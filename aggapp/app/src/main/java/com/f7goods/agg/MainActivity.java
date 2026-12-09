@@ -186,22 +186,40 @@ public class MainActivity extends ComponentActivity {
 
     /**
      * 周边页（f7goods.com）在移动端会自己渲染一条固定在底部的 .app-tabbar，
-     * 和 App 自己的底栏叠成双底栏。页面加载完成后注入一段样式把它隐藏；
-     * 站点为这条底栏在 body 上预留了底部留白（--tabbar-clearance，约 80px），
-     * 一并归零，避免隐藏后页面底部空出一条。选择器匹配不到时什么也不做。
-     * 样式节点常驻 DOM，站点用 JS 后插入的 tabbar 也会被同一条规则隐藏。
+     * 和 App 自己的底栏叠成双底栏。2.10.3 曾直接把它隐藏，结果连带丢掉了
+     * 「周边概览 / 近期活动 / 同人作者 / 同人企划 / 同人动态」5 个快捷入口。
+     * 这里改为把站点这条导航搬到站点顶栏（52px）下方，变成 40px 高的横向
+     * 图标 + 文字条；同时把站点为底栏预留的 --tabbar-clearance 归零，
+     * 并把 body 顶部留白改成 92px（52 + 40），避免遮住正文。
+     * 页面加载完成后注入一段常驻样式，站点用 JS 后插入的 tabbar 也会被
+     * 同一条规则覆盖；选择器匹配不到时什么也不做。
      */
-    private static final String HIDE_SITE_TABBAR_JS =
+    private static final String SITE_QUICKNAV_CSS_JS =
             "(function(){try{"
-            + "var id='f7agg-hide-site-tabbar';"
+            + "var id='f7agg-site-quicknav-top';"
             + "if(!document.getElementById(id)){"
             + "var s=document.createElement('style');s.id=id;"
-            + "s.textContent='.app-tabbar{display:none!important;}"
-            + ":root{--tabbar-clearance:0px!important;}';"
+            + "s.textContent='"
+            + ":root{--tabbar-clearance:0px!important;}"
+            + "@media (max-width:768px){"
+            + ".app-tabbar{display:flex!important;position:fixed!important;"
+            + "top:52px!important;bottom:auto!important;left:0!important;right:0!important;"
+            + "height:40px!important;padding:0 6px!important;border-radius:0!important;"
+            + "border-left:0!important;border-right:0!important;border-top:0!important;"
+            + "background:rgba(246,242,235,.97)!important;"
+            + "box-shadow:0 2px 8px rgba(34,32,30,.08)!important;z-index:1100!important;}"
+            + ".tab-btn{flex-direction:row!important;gap:5px!important;font-size:12px!important;"
+            + "min-height:36px!important;border-radius:12px!important;}"
+            + ".tab-btn svg{width:18px!important;height:18px!important;}"
+            + ".tab-btn.active{background:rgba(217,79,92,.10)!important;}"
+            + ".tab-btn.active::before{display:none!important;}"
+            + "body.app-mode{padding-top:92px!important;padding-bottom:0!important;}"
+            + "}';"
             + "(document.head||document.documentElement).appendChild(s);}"
             + "var els=document.querySelectorAll('.app-tabbar');"
             + "for(var i=0;i<els.length;i++){"
-            + "els[i].style.setProperty('display','none','important');}"
+            + "if(els[i].style.getPropertyValue('display')==='none'){"
+            + "els[i].style.removeProperty('display');}}"
             + "}catch(e){}})()";
 
     private static boolean isF7GoodsUrl(String url) {
@@ -229,9 +247,9 @@ public class MainActivity extends ComponentActivity {
         web.setWebViewClient(new WebViewClient() {
             @Override
             public void onPageFinished(WebView view, String url) {
-                // 每次加载完成都注入：站内跳转、回退、刷新后都能隐藏网站自带底栏
+                // 每次加载完成都注入：站内跳转、回退、刷新后都把站点快捷导航搬到顶部
                 if (isF7GoodsUrl(url)) {
-                    view.evaluateJavascript(HIDE_SITE_TABBAR_JS, null);
+                    view.evaluateJavascript(SITE_QUICKNAV_CSS_JS, null);
                 }
             }
 
