@@ -1,0 +1,27 @@
+pluginManagement {
+    repositories {
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories {
+        google()
+        mavenCentral()
+        maven { url 'https://maven.aliyun.com/repository/public' }
+        maven { url 'https://jitpack.io' }
+        maven { url 'https://developer.huawei.com/repo/' }
+        maven { url 'https://developer.hihonor.com/repo' }
+    }
+    versionCatalogs {
+        libs { from(files('../third_party/FluxTie/gradle/libs.versions.toml')) }
+    }
+}
+
+rootProject.name = 'f7goods-agg'
+include ':app'
+include ':tieba'
+project(':tieba').projectDir = new File('../third_party/FluxTie/app')

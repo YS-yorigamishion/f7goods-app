@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@color/paper"
+    android:fitsSystemWindows="true">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:orientation="vertical">
+
+        <FrameLayout
+            android:id="@+id/content"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1" />
+
+        <LinearLayout
+            android:id="@+id/tabbar"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:background="@color/card"
+            android:elevation="8dp"
+            android:paddingTop="6dp"
+            android:paddingBottom="6dp">
+
+            <TextView
+                android:id="@+id/tab0"
+                style="@style/TabItem"
+                android:text="周边" />
+
+            <TextView
+                android:id="@+id/tab1"
+                style="@style/TabItem"
+                android:text="Wiki" />
+
+            <TextView
+                android:id="@+id/tab2"
+                style="@style/TabItem"
+                android:text="视频" />
+
+            <TextView
+                android:id="@+id/tab3"
+                style="@style/TabItem"
+                android:text="贴吧" />
+
+            <TextView
+                android:id="@+id/tab4"
+                style="@style/TabItem"
+                android:text="我的" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <FrameLayout
+        android:id="@+id/overlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="@color/paper"
+        android:visibility="gone" />
+</FrameLayout>

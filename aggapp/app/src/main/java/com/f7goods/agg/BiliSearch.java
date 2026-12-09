@@ -1,0 +1,372 @@
+package com.f7goods.agg;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URLEncoder;
+import java.security.MessageDigest;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Date;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+
+/**
+ * B 站视频搜索：走 PiliPlus 同款路线
+ * - wbi 签名（img_key/sub_key + mixinKeyEncTab + md5）
+ * - PC 端请求头（search.bilibili.com 作为 referer/origin）
+ * - 官方搜索接口分页，前端只做追加
+ */
+final class BiliSearch {
+
+    private static final String UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                    + "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+    private static final String[] TERMS = {
+            "永远的7日之都"
+    };
+
+    private static final int[] MIXIN_TAB = {
+            46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
+            27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13,
+            37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4,
+            22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52
+    };
+
+    private static final String[] FAN_WORDS = {
+            "同人", "手书", "mmd", "mad", "amv", "cos", "cosplay", "手绘", "描改",
+            "翻唱", "配音", "混剪", "二创", "插画", "黏土", "live2d"
+    };
+
+    private static final String[] GAME_WORDS = {
+            "实况", "攻略", "抽卡", "卡池", "强度", "版本", "更新", "活动", "玩法",
+            "战斗", "剧情", "评测", "新手", "入坑", "福利", "机制", "数值", "副本",
+            "养成", "阵容", "通关", "打法", "配队", "任务", "轮回", "结局"
+    };
+
+    private static String imgKey;
+    private static String subKey;
+    private static long keyExpire = 0L;
+
+    private static final ExecutorService POOL = Executors.newFixedThreadPool(4);
+    private static String COOKIE = null;
+    private static String LOGIN_COOKIE = null;
+
+    static void setLoginCookie(String cookie) {
+        LOGIN_COOKIE = (cookie == null || cookie.trim().isEmpty()) ? null : cookie;
+    }
+    private static final Set<String> EMITTED = Collections.synchronizedSet(new HashSet<>());
+
+    private BiliSearch() {
+    }
+
+    /** 每批：首批 20 条，之后 30 条 */
+    static MainActivity.Result fetch(String category, boolean blockAi, int page) throws Exception {
+        final int limit = page <= 1 ? 20 : 30;
+        List<MainActivity.Video> pool = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        final int safePage = Math.max(1, page);
+
+        List<Future<List<MainActivity.Video>>> futures = new ArrayList<>();
+        for (final String term : TERMS) {
+            futures.add(POOL.submit(() -> {
+                List<MainActivity.Video> out = new ArrayList<>();
+                JSONArray arr = searchPage(term, safePage);
+                if (arr == null) return out;
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject item = arr.optJSONObject(i);
+                    if (item == null) continue;
+                    MainActivity.Video v = parseVideo(item);
+                    if (v == null || v.id.isEmpty()) continue;
+                    out.add(v);
+                }
+                return out;
+            }));
+        }
+
+        int aiDropped = 0;
+        for (Future<List<MainActivity.Video>> f : futures) {
+            List<MainActivity.Video> list;
+            try {
+                list = f.get();
+            } catch (Exception e) {
+                continue;
+            }
+            for (MainActivity.Video v : list) {
+                boolean fresh;
+                synchronized (EMITTED) {
+                    fresh = EMITTED.add(v.id);
+                }
+                if (!fresh) continue;
+                if (!MainActivity.isRelevantVideo(v)) continue;
+                if (blockAi && isAiVideo(v)) {
+                    aiDropped++;
+                    continue;
+                }
+                if (!"all".equals(category) && !category.equals(v.category)) continue;
+                pool.add(v);
+            }
+        }
+
+        List<MainActivity.Video> items = pool.size() > limit
+                ? new ArrayList<>(pool.subList(0, limit))
+                : pool;
+
+        MainActivity.Result r = new MainActivity.Result();
+        r.items = items;
+        r.total = pool.size();
+        r.aiDropped = aiDropped;
+        // 搜索接口分页上限约 50 页；本页有结果就认为还有下一页
+        r.hasMore = !pool.isEmpty() && safePage < 50;
+        return r;
+    }
+
+    private static MainActivity.Video parseVideo(JSONObject item) {
+        try {
+            MainActivity.Video v = new MainActivity.Video();
+            v.id = item.optString("bvid");
+            v.title = clean(item.optString("title"));
+            v.author = item.optString("author");
+            v.cover = fixUrl(item.optString("pic"));
+            Object tagObj = item.opt("tag");
+            if (tagObj instanceof JSONArray) {
+                JSONArray tagArr = (JSONArray) tagObj;
+                StringBuilder tagSb = new StringBuilder();
+                for (int t = 0; t < tagArr.length(); t++) {
+                    if (tagSb.length() > 0) tagSb.append(',');
+                    tagSb.append(tagArr.optString(t));
+                }
+                v.tags = tagSb.toString();
+            } else {
+                v.tags = item.optString("tag");
+            }
+            v.typename = item.optString("typename");
+            v.duration = item.optString("duration");
+            v.url = "https://www.bilibili.com/video/" + v.id;
+            String playStr = item.optString("play", "0");
+            try {
+                v.play = Integer.parseInt(playStr);
+            } catch (Exception ignored) {
+                v.play = 0;
+            }
+            long pub = item.optLong("pubdate");
+            if (pub > 0) {
+                v.publishedAt = new SimpleDateFormat("yyyy-MM-dd", Locale.CHINA)
+                        .format(new Date(pub * 1000L));
+            } else {
+                v.publishedAt = "";
+            }
+            v.category = classify(v.title, v.tags);
+            return v;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static String clean(String raw) {
+        if (raw == null) return "";
+        return raw.replace("<em class=\"keyword\">", "")
+                .replace("</em>", "")
+                .replace("&amp;", "&")
+                .replace("&quot;", "\"")
+                .replace("&#39;", "'")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .trim();
+    }
+
+    private static String fixUrl(String url) {
+        if (url == null || url.isEmpty()) return "";
+        if (url.startsWith("//")) return "https:" + url;
+        return url;
+    }
+
+    private static String classify(String title, String tags) {
+        String blob = (title + " " + tags).toLowerCase(Locale.ROOT);
+        for (String w : FAN_WORDS) {
+            if (blob.contains(w)) return "fanwork";
+        }
+        for (String w : GAME_WORDS) {
+            if (blob.contains(w)) return "game";
+        }
+        return "other";
+    }
+
+    private static boolean isAiVideo(MainActivity.Video v) {
+        String titleTags = ((v.title == null ? "" : v.title) + " " + (v.tags == null ? "" : v.tags))
+                .toLowerCase(Locale.ROOT);
+        String full = titleTags + " " + (v.typename == null ? "" : v.typename);
+        if (full.contains("ai绘画") || full.contains("ai画") || full.contains("ai生成")
+                || full.contains("ai翻唱") || full.contains("ai视频") || full.contains("ai作画")
+                || full.contains("ai配音") || full.contains("ai cover") || full.contains("suno")) {
+            return true;
+        }
+        return java.util.regex.Pattern.compile("(^|[^a-z])ai([^a-z]|$)").matcher(titleTags).find();
+    }
+
+    // ================= 搜索 =================
+
+    private static JSONArray searchPage(String term, int page) throws Exception {
+        ensureKeys();
+        long wts = System.currentTimeMillis() / 1000L;
+        Map<String, Object> params = new LinkedHashMap<>();
+        params.put("search_type", "video");
+        params.put("keyword", term);
+        params.put("page", page);
+        params.put("page_size", 20);
+        params.put("order", "pubdate");
+        params.put("platform", "pc");
+        params.put("web_location", 1430654);
+
+        String query = sign(params, wts);
+        String url = "https://api.bilibili.com/x/web-interface/wbi/search/type?" + query;
+        JSONObject o = getJson(url, term);
+        if (o.optInt("code") != 0) {
+            throw new Exception("search " + o.optInt("code") + " " + o.optString("message"));
+        }
+        JSONObject data = o.optJSONObject("data");
+        if (data != null && data.opt("v_voucher") != null) {
+            throw new Exception("触发风控，请稍后再试");
+        }
+        return data == null ? null : data.optJSONArray("result");
+    }
+
+    private static synchronized void ensureKeys() throws Exception {
+        if (imgKey != null && System.currentTimeMillis() < keyExpire) return;
+        JSONObject o = getJsonRaw("https://api.bilibili.com/x/web-interface/nav");
+        JSONObject data = o.optJSONObject("data");
+        JSONObject wbi = data == null ? null : data.optJSONObject("wbi_img");
+        if (wbi == null) throw new Exception("获取 wbi key 失败");
+        imgKey = keyFromUrl(wbi.optString("img_url"));
+        subKey = keyFromUrl(wbi.optString("sub_url"));
+        keyExpire = System.currentTimeMillis() + 20 * 60 * 1000L;
+    }
+
+    private static String keyFromUrl(String url) {
+        if (url == null) return "";
+        int slash = url.lastIndexOf('/');
+        String name = slash >= 0 ? url.substring(slash + 1) : url;
+        int dot = name.indexOf('.');
+        return dot > 0 ? name.substring(0, dot) : name;
+    }
+
+    private static String mixinKey() {
+        String raw = imgKey + subKey;
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < MIXIN_TAB.length && i < raw.length(); i++) {
+            sb.append(raw.charAt(MIXIN_TAB[i]));
+        }
+        String mix = sb.toString();
+        return mix.length() > 32 ? mix.substring(0, 32) : mix;
+    }
+
+    static String signParams(Map<String, Object> params) throws Exception {
+        ensureKeys();
+        long wts = System.currentTimeMillis() / 1000L;
+        return sign(params, wts);
+    }
+
+    private static String sign(Map<String, Object> params, long wts) throws Exception {
+        List<String> keys = new ArrayList<>(params.keySet());
+        Collections.sort(keys);
+        StringBuilder sb = new StringBuilder();
+        for (String k : keys) {
+            String v = String.valueOf(params.get(k)).replaceAll("[!'()*]", "");
+            if (sb.length() > 0) sb.append('&');
+            sb.append(URLEncoder.encode(k, "UTF-8")).append('=')
+                    .append(URLEncoder.encode(v, "UTF-8"));
+        }
+        sb.append("&wts=").append(wts);
+        String wRid = md5(sb.toString() + mixinKey());
+        return sb.toString() + "&w_rid=" + wRid;
+    }
+
+    private static String md5(String text) throws Exception {
+        MessageDigest md = MessageDigest.getInstance("MD5");
+        byte[] bytes = md.digest(text.getBytes("UTF-8"));
+        StringBuilder sb = new StringBuilder();
+        for (byte b : bytes) sb.append(String.format("%02x", b));
+        return sb.toString();
+    }
+
+    // ================= 网络 =================
+
+
+    private static synchronized String cookieHeader() {
+        if (LOGIN_COOKIE != null) return LOGIN_COOKIE;
+        if (COOKIE != null) return COOKIE;
+        try {
+            HttpURLConnection conn = (HttpURLConnection) new URL("https://www.bilibili.com/").openConnection();
+            conn.setConnectTimeout(6000);
+            conn.setReadTimeout(6000);
+            conn.setRequestProperty("User-Agent", UA);
+            StringBuilder sb = new StringBuilder();
+            for (Map.Entry<String, List<String>> e : conn.getHeaderFields().entrySet()) {
+                if (e.getKey() == null || !"set-cookie".equalsIgnoreCase(e.getKey())) continue;
+                for (String raw : e.getValue()) {
+                    String pair = raw.split(";")[0];
+                    if (pair.startsWith("buvid3=") || pair.startsWith("buvid4=") || pair.startsWith("b_nut=")) {
+                        if (sb.length() > 0) sb.append("; ");
+                        sb.append(pair);
+                    }
+                }
+            }
+            COOKIE = sb.length() > 0 ? sb.toString()
+                    : "buvid3=" + UUID.randomUUID().toString().replace("-", "").toUpperCase() + "infoc";
+        } catch (Exception e) {
+            COOKIE = "buvid3=" + UUID.randomUUID().toString().replace("-", "").toUpperCase() + "infoc";
+        }
+        return COOKIE;
+    }
+
+    private static JSONObject getJson(String url, String keyword) throws Exception {
+        HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
+        conn.setConnectTimeout(8000);
+        conn.setReadTimeout(15000);
+        conn.setRequestProperty("User-Agent", UA);
+        conn.setRequestProperty("Referer",
+                "https://search.bilibili.com/video?keyword=" + URLEncoder.encode(keyword, "UTF-8"));
+        conn.setRequestProperty("Origin", "https://search.bilibili.com");
+        conn.setRequestProperty("Accept", "application/json");
+        conn.setRequestProperty("Cookie", cookieHeader());
+        int code = conn.getResponseCode();
+        InputStream in = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
+        return new JSONObject(readAll(in));
+    }
+
+    private static JSONObject getJsonRaw(String url) throws Exception {
+        HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
+        conn.setConnectTimeout(8000);
+        conn.setReadTimeout(12000);
+        conn.setRequestProperty("User-Agent", UA);
+        conn.setRequestProperty("Referer", "https://www.bilibili.com/");
+        conn.setRequestProperty("Cookie", cookieHeader());
+        int code = conn.getResponseCode();
+        InputStream in = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
+        return new JSONObject(readAll(in));
+    }
+
+    private static String readAll(InputStream in) throws Exception {
+        StringBuilder sb = new StringBuilder();
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(in, "UTF-8"))) {
+            String line;
+            while ((line = reader.readLine()) != null) sb.append(line);
+        }
+        return sb.toString();
+    }
+}
