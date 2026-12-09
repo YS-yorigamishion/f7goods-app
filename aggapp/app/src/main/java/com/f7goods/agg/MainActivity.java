@@ -184,6 +184,36 @@ public class MainActivity extends ComponentActivity {
 
     // ================= WebView =================
 
+    /**
+     * 周边页（f7goods.com）在移动端会自己渲染一条固定在底部的 .app-tabbar，
+     * 和 App 自己的底栏叠成双底栏。页面加载完成后注入一段样式把它隐藏；
+     * 站点为这条底栏在 body 上预留了底部留白（--tabbar-clearance，约 80px），
+     * 一并归零，避免隐藏后页面底部空出一条。选择器匹配不到时什么也不做。
+     * 样式节点常驻 DOM，站点用 JS 后插入的 tabbar 也会被同一条规则隐藏。
+     */
+    private static final String HIDE_SITE_TABBAR_JS =
+            "(function(){try{"
+            + "var id='f7agg-hide-site-tabbar';"
+            + "if(!document.getElementById(id)){"
+            + "var s=document.createElement('style');s.id=id;"
+            + "s.textContent='.app-tabbar{display:none!important;}"
+            + ":root{--tabbar-clearance:0px!important;}';"
+            + "(document.head||document.documentElement).appendChild(s);}"
+            + "var els=document.querySelectorAll('.app-tabbar');"
+            + "for(var i=0;i<els.length;i++){"
+            + "els[i].style.setProperty('display','none','important');}"
+            + "}catch(e){}})()";
+
+    private static boolean isF7GoodsUrl(String url) {
+        try {
+            String host = Uri.parse(url).getHost();
+            return host != null
+                    && (host.equals("f7goods.com") || host.endsWith(".f7goods.com"));
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     private WebView buildWebView(String url) {
         WebView web = new WebView(this);
         WebSettings s = web.getSettings();
@@ -197,6 +227,14 @@ public class MainActivity extends ComponentActivity {
         CookieManager.getInstance().setAcceptThirdPartyCookies(web, true);
         web.setBackgroundColor(getColor(R.color.paper));
         web.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                // 每次加载完成都注入：站内跳转、回退、刷新后都能隐藏网站自带底栏
+                if (isF7GoodsUrl(url)) {
+                    view.evaluateJavascript(HIDE_SITE_TABBAR_JS, null);
+                }
+            }
+
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, android.webkit.WebResourceRequest request) {
                 return openExternalIfNeeded(request.getUrl());
