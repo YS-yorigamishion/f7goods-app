@@ -1290,7 +1290,13 @@ public class MainActivity extends ComponentActivity {
         }
         long now = System.currentTimeMillis();
         if (now - backAt < 2000) {
-            super.onBackPressed();
+            // 退出请直接 finish()。不能调 super.onBackPressed()：
+            // ComponentActivity.onBackPressed() 会经 OnBackPressedDispatcher 重新派发到
+            // 本 Activity 注册的 OnBackPressedCallback（见上方 addCallback），回调又进入
+            // handleBackPressed()，在“再按一次退出”的 2 秒窗口内形成
+            // handleBackPressed -> super.onBackPressed -> callback -> handleBackPressed
+            // 的无限递归，最终 StackOverflowError（item 12）。
+            finish();
         } else {
             backAt = now;
             Toast.makeText(this, "再按一次退出", Toast.LENGTH_SHORT).show();
