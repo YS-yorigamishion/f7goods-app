@@ -89,6 +89,8 @@ public class MainActivity extends ComponentActivity {
 
     private FrameLayout content;
     private ActivityResultLauncher<Intent> settingsLauncher;
+    private ActivityResultLauncher<String> exportFavoritesLauncher;
+    private ActivityResultLauncher<String[]> importFavoritesLauncher;
     private FrameLayout overlay;
     private final TextView[] tabs = new TextView[5];
     private int tab = 0;
@@ -111,6 +113,8 @@ public class MainActivity extends ComponentActivity {
     private TextView biliStatus;
     private TextView biliLoginBtn;
     private boolean lastLoggedIn = false;
+    /** 「我的」页上次渲染时的登录态，用于从登录页/退出登录返回后刷新 */
+    private boolean lastMineLoggedIn = false;
     private BiliRvAdapter adapter;
     /** 已加载的完整列表：屏蔽规则只过滤视图，不删这里的数据 */
     private final List<Video> videos = new ArrayList<>();
@@ -202,6 +206,47 @@ public class MainActivity extends ComponentActivity {
         settingsLauncher = registerForActivityResult(
                 new ActivityResultContracts.StartActivityForResult(),
                 result -> showTab(4));
+        exportFavoritesLauncher = registerForActivityResult(
+                new ActivityResultContracts.CreateDocument("application/json"),
+                uri -> {
+                    if (uri == null) return;
+                    FavoritesIO.ExportResult result = FavoritesIO.exportTo(this, uri);
+                    if (result.error == null) {
+                        Toast.makeText(this, "已导出 " + result.count + " 条收藏",
+                                Toast.LENGTH_SHORT).show();
+                    } else {
+                        Toast.makeText(this, "导出失败：" + result.error,
+                                Toast.LENGTH_LONG).show();
+                    }
+                });
+        importFavoritesLauncher = registerForActivityResult(
+                new ActivityResultContracts.OpenDocument(),
+                uri -> {
+                    if (uri == null) return;
+                    FavoritesIO.importFrom(this, uri, (imported, skipped, error) -> {
+                        if (error != null) {
+                            new AlertDialog.Builder(this)
+                                    .setTitle("导入失败")
+                                    .setMessage(error)
+                                    .setPositiveButton("好", null)
+                                    .show();
+                            return;
+                        }
+                        String message = "导入 " + imported + " 条，跳过 " + skipped
+                                + " 条（重复/无效）";
+                        if (imported == 0 && skipped == 0) {
+                            message += "\n文件里没有收藏条目。";
+                        }
+                        new AlertDialog.Builder(this)
+                                .setTitle("导入收藏")
+                                .setMessage(message)
+                                .setPositiveButton("好", null)
+                                .show();
+                        if (imported > 0 && overlay.getVisibility() == View.VISIBLE) {
+                            openFavorites();
+                        }
+                    });
+                });
         overlay = findViewById(R.id.overlay);
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override
@@ -222,6 +267,12 @@ public class MainActivity extends ComponentActivity {
         showTab(getPrefs().getInt("last_tab", 0));
         // 冷启动静默检查更新：24 小时内最多一次，失败不打扰（手动入口在「我的 → 关于」）
         UpdateChecker.maybeCheckOnStartup(this);
+        // 首次启动（含覆盖升级后第一次）自动显示一次新手引导；完成/跳过后不再自动出现
+        if (savedInstanceState == null && !OnboardingActivity.hasSeen(this)) {
+            Intent onboarding = new Intent(this, OnboardingActivity.class);
+            onboarding.putExtra(OnboardingActivity.EXTRA_FIRST_RUN, true);
+            startActivity(onboarding);
+        }
     }
 
     @Override
@@ -745,6 +796,10 @@ public class MainActivity extends ComponentActivity {
         if (now != lastLoggedIn) {
             lastLoggedIn = now;
             if (biliList != null) loadBili(false);
+        }
+        // 从 B 站登录页/退出登录返回后，刷新「我的」里的账号状态
+        if (tab == 4 && overlay.getVisibility() != View.VISIBLE && now != lastMineLoggedIn) {
+            showTab(4);
         }
     }
 
@@ -1286,15 +1341,28 @@ public class MainActivity extends ComponentActivity {
 
         addMineSection(root, "内容");
         addMineRow(root, "收藏夹", () -> openFavorites());
-        addMineRow(root, "B 站账号", () -> {
+        boolean loggedIn = BiliAuth.isLoggedIn(this);
+        lastMineLoggedIn = loggedIn;
+        String accountStatus;
+        if (loggedIn) {
+            String name = BiliAuth.userName(this);
+            accountStatus = name == null || name.trim().isEmpty()
+                    ? "已登录" : "已登录 · " + name.trim();
+        } else {
+            accountStatus = "未登录";
+        }
+        addMineRowWithStatus(root, "B 站账号", accountStatus, () -> {
             if (BiliAuth.isLoggedIn(this)) {
                 String name = BiliAuth.userName(this);
                 new AlertDialog.Builder(this)
                         .setTitle("B 站账号")
-                        .setMessage(name.isEmpty() ? "已登录" : "已登录：" + name)
+                        .setMessage(name == null || name.isEmpty() ? "已登录" : "已登录：" + name)
                         .setPositiveButton("退出登录", (d, w) -> {
                             BiliAuth.logout(this);
+                            lastLoggedIn = false;
+                            updateBiliLoginBtn();
                             Toast.makeText(this, "已退出 B 站账号", Toast.LENGTH_SHORT).show();
+                            showTab(4);
                         })
                         .setNegativeButton("关闭", null)
                         .show();
@@ -1329,6 +1397,8 @@ public class MainActivity extends ComponentActivity {
         addMineRow(root, "检查更新", () -> UpdateChecker.check(this, true));
         addMineRow(root, "隐私说明", () -> AboutPage.showPrivacy(this));
         addMineRow(root, "开源许可", () -> AboutPage.showLicenses(this));
+        addMineRow(root, "新手引导", () ->
+                startActivity(new Intent(this, OnboardingActivity.class)));
         addMineRow(root, "版本 " + AboutPage.versionText(this), () -> showAbout());
         return sv;
     }
@@ -2015,7 +2085,7 @@ public class MainActivity extends ComponentActivity {
     }
 
 
-        private void addMineRow(LinearLayout parent, String label, Runnable onClick) {
+    private void addMineRow(LinearLayout parent, String label, Runnable onClick) {
         TextView row = new TextView(this);
         row.setText(label);
         row.setTextSize(14f);
@@ -2026,6 +2096,36 @@ public class MainActivity extends ComponentActivity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.topMargin = dp(10);
         row.setLayoutParams(lp);
+        row.setOnClickListener(v -> onClick.run());
+        parent.addView(row);
+    }
+
+    /** 带右侧状态文字的设置行（如「B 站账号  未登录」） */
+    private void addMineRowWithStatus(LinearLayout parent, String label, String status,
+                                      Runnable onClick) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(14), dp(16), dp(14), dp(16));
+        row.setBackgroundResource(R.drawable.card_bg);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(10);
+        row.setLayoutParams(lp);
+
+        TextView name = new TextView(this);
+        name.setText(label);
+        name.setTextSize(14f);
+        name.setTextColor(getColor(R.color.ink));
+        row.addView(name, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView value = new TextView(this);
+        value.setText(status);
+        value.setTextSize(13f);
+        value.setTextColor(getColor(R.color.muted));
+        row.addView(value);
+
         row.setOnClickListener(v -> onClick.run());
         parent.addView(row);
     }
@@ -2082,10 +2182,26 @@ public class MainActivity extends ComponentActivity {
         t.setTextSize(15f);
         t.setTypeface(Typeface.DEFAULT_BOLD);
         t.setTextColor(getColor(R.color.ink));
-        bar.addView(t);
-        page.addView(bar, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(52)));
+        bar.addView(t, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
+        TextView export = new TextView(this);
+        export.setText("导出");
+        export.setTextSize(13f);
+        export.setTextColor(getColor(R.color.accent));
+        export.setPadding(dp(10), dp(12), dp(10), dp(12));
+        export.setOnClickListener(v ->
+                exportFavoritesLauncher.launch(FavoritesIO.suggestedFileName()));
+        bar.addView(export);
+
+        TextView importBtn = new TextView(this);
+        importBtn.setText("导入");
+        importBtn.setTextSize(13f);
+        importBtn.setTextColor(getColor(R.color.accent));
+        importBtn.setPadding(dp(10), dp(12), dp(14), dp(12));
+        importBtn.setOnClickListener(v ->
+                importFavoritesLauncher.launch(new String[]{"*/*"}));
+        bar.addView(importBtn);
         ListView list = new ListView(this);
         list.setDivider(null);
         list.setDividerHeight(dp(8));
@@ -2095,6 +2211,9 @@ public class MainActivity extends ComponentActivity {
         list.setAdapter(favAdapter);
         list.setOnItemClickListener((p, v, pos, id) -> openDetail(favs.get(pos).url, favs.get(pos).title));
         page.addView(list);
+        // 顶栏最后加，保证盖在列表之上，返回/导出/导入可点
+        page.addView(bar, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(52)));
 
         showOverlay(page);
     }
@@ -3235,7 +3354,6 @@ public class MainActivity extends ComponentActivity {
         }
 
         static void toggleFavorite(Context context, Video video) {
-            SharedPreferences sp = context.getSharedPreferences("agg", Context.MODE_PRIVATE);
             List<Video> list = loadFavorites(context);
             boolean removed = false;
             for (int i = 0; i < list.size(); i++) {
@@ -3246,6 +3364,11 @@ public class MainActivity extends ComponentActivity {
                 }
             }
             if (!removed) list.add(0, video);
+            saveFavorites(context, list);
+        }
+
+        static void saveFavorites(Context context, List<Video> list) {
+            SharedPreferences sp = context.getSharedPreferences("agg", Context.MODE_PRIVATE);
             JSONArray arr = new JSONArray();
             for (Video v : list) arr.put(v.toJson());
             sp.edit().putString("favorites", arr.toString()).apply();
