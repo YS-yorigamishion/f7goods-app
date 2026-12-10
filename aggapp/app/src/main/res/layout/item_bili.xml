@@ -107,12 +107,30 @@
         </LinearLayout>
     </LinearLayout>
 
-    <TextView
-        android:id="@+id/star"
+    <LinearLayout
         android:layout_width="40dp"
         android:layout_height="match_parent"
-        android:gravity="center"
-        android:text="☆"
-        android:textSize="24sp"
-        android:textColor="@color/accent" />
+        android:orientation="vertical"
+        android:gravity="center_horizontal">
+
+        <TextView
+            android:id="@+id/cardMore"
+            android:layout_width="40dp"
+            android:layout_height="36dp"
+            android:gravity="center"
+            android:text="⋯"
+            android:textSize="20sp"
+            android:textColor="@color/muted"
+            android:contentDescription="更多操作" />
+
+        <TextView
+            android:id="@+id/star"
+            android:layout_width="40dp"
+            android:layout_height="0dp"
+            android:layout_weight="1"
+            android:gravity="center"
+            android:text="☆"
+            android:textSize="24sp"
+            android:textColor="@color/accent" />
+    </LinearLayout>
 </LinearLayout>
