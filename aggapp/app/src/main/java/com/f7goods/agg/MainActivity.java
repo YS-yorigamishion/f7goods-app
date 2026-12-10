@@ -106,18 +106,22 @@ public class MainActivity extends ComponentActivity {
     private boolean newestFirst = true;
     private boolean loadingMore = false;
     private boolean biliHasMore = false;
+    private boolean pendingBiliRefresh = false;
     private boolean autoPaused = false;
     private int customBlockedTotal = 0;
     private int aiBlockedTotal = 0;
     private long lastLoadAt = 0L;
     private TextView loadMoreView;
-
     private String category = "all";
     private boolean blockAi = true;
     private SharedPreferences sp;
     private ValueCallback<Uri[]> fileCallback;
     private View overlayPage;
     private long backAt = 0L;
+    /** 关于页版本号连点计数：满 DEV_TAPS 次解锁开发者选项 */
+    private static final int DEV_TAPS = 7;
+    private int versionTapCount = 0;
+    private long versionTapAt = 0L;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -168,7 +172,10 @@ public class MainActivity extends ComponentActivity {
         } else if (index == 2) {
             if (biliView == null) biliView = buildBiliView();
             target = biliView;
-            if (videos.isEmpty()) loadBili(false);
+            if (videos.isEmpty() || pendingBiliRefresh) {
+                pendingBiliRefresh = false;
+                loadBili(false);
+            }
         } else if (index == 3) {
             target = com.huanchengfly.tieba.post.EmbeddedForumHostKt.createEmbeddedForumView(this);
         } else {
@@ -395,6 +402,7 @@ public class MainActivity extends ComponentActivity {
             public void onScrolled(RecyclerView view, int dx, int dy) {
                 if (dy <= 0) return;
                 if (loadingMore || !biliHasMore) return;
+                if (emptyRounds >= 5) return;
                 if (System.currentTimeMillis() - lastLoadAt < 1200L) return;
                 int last = layoutManager.findLastVisibleItemPosition();
                 if (last >= adapter.getItemCount() - 8) {
@@ -404,8 +412,37 @@ public class MainActivity extends ComponentActivity {
         });
         root.addView(biliList, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        // 列表底部的「加载更多」兜底：滑到最底后仍可点，到底时明确写「没有更多了」
+        loadMoreView = new TextView(this);
+        loadMoreView.setTextSize(12f);
+        loadMoreView.setGravity(Gravity.CENTER);
+        loadMoreView.setPadding(0, dp(12), 0, dp(12));
+        loadMoreView.setTextColor(getColor(R.color.accent));
+        loadMoreView.setText("加载更多");
+        loadMoreView.setOnClickListener(v -> {
+            if (loadingMore || !biliHasMore) return;
+            emptyRounds = 0;
+            loadBili(true);
+        });
+        root.addView(loadMoreView, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         rebuildChips();
         return root;
+    }
+
+    private void updateLoadMoreView() {
+        if (loadMoreView == null) return;
+        if (loadingMore) {
+            loadMoreView.setText("加载中…");
+            loadMoreView.setTextColor(getColor(R.color.muted));
+        } else if (biliHasMore) {
+            loadMoreView.setText("加载更多");
+            loadMoreView.setTextColor(getColor(R.color.accent));
+        } else {
+            loadMoreView.setText("没有更多了");
+            loadMoreView.setTextColor(getColor(R.color.muted));
+        }
     }
 
     private void rebuildChips() {
@@ -483,6 +520,12 @@ public class MainActivity extends ComponentActivity {
     }
 
     private void loadBili(boolean more) {
+        // 视频页还没建出来（例如在「我的」里改了 BFF 地址/屏蔽词）：标记待刷新，
+        // 切到「视频」页时再加载，避免空指针也不丢设置
+        if (biliStatus == null) {
+            pendingBiliRefresh = true;
+            return;
+        }
         final int seq = ++loadSeq;
         String loginCookie = BiliAuth.isLoggedIn(this) ? BiliAuth.cookie(this) : null;
         DirectBili.setLoginCookie(loginCookie);
@@ -506,32 +549,29 @@ public class MainActivity extends ComponentActivity {
             biliStatus.setText("加载中…");
         }
         loadingMore = true;
+        updateLoadMoreView();
         new Thread(() -> {
             try {
                 Result r;
                 String mode;
                 if (base.isEmpty() || "direct".equalsIgnoreCase(base)) {
-                    Result primary = null;
-                    Exception primaryError = null;
+                    // 直连优先。分页游标由 DirectBili 自己按「时间窗口 + 页码」维护，
+                    // 失败时不再把空结果当成「到底」，也不切到 wbi 的另一套页码
+                    // （两套页码错位会把已显示的内容再拿一遍，表现成静默停住）。
                     try {
-                        primary = DirectBili.fetch(category, blockAi, page, newestFirst);
-                    } catch (Exception e) {
-                        primaryError = e;
-                    }
-                    if (primary != null && !primary.items.isEmpty()) {
-                        r = primary;
+                        r = DirectBili.fetch(category, blockAi, page, newestFirst);
                         mode = "B 站抓取";
-                    } else {
-                        try {
+                    } catch (Exception directError) {
+                        if (page > 1) {
+                            Result failed = new Result();
+                            failed.warning = describeError(directError);
+                            failed.hasMore = true;
+                            r = failed;
+                            mode = "B 站抓取";
+                        } else {
+                            // 首屏失败才换 wbi 签名接口兜底；后续页继续用同一套游标重试
                             r = BiliSearch.fetch(category, blockAi, page);
-                            mode = primary == null ? "抓取失败，已用 wbi" : "抓取为空，已用 wbi";
-                        } catch (Exception wbiError) {
-                            if (primary != null) {
-                                r = primary;
-                                mode = "B 站抓取（本页无新内容）";
-                            } else {
-                                throw primaryError != null ? primaryError : wbiError;
-                            }
+                            mode = "抓取失败，已用 wbi";
                         }
                     }
                 } else {
@@ -576,36 +616,37 @@ public class MainActivity extends ComponentActivity {
                     biliPage = page;
                     biliHasMore = result.hasMore;
                     lastLoadAt = System.currentTimeMillis();
-                    if (videos.isEmpty()) {
-                        biliStatus.setText(modeText + " · 没有拿到内容，点「刷新」或检查网络");
-                    } else {
-                        biliStatus.setText(modeText + " · 已加载 " + videos.size()
-                                + " 条 · 屏蔽 " + customBlockedTotal);
-                    }
-                    if (added == 0 && !result.items.isEmpty()
-                            && anyWords.length == 0 && titleWords.length == 0) {
-                        int rescue = 0;
-                        for (Video v : result.items) {
-                            if (videoIds.add(v.id)) {
-                                videos.add(v);
-                                rescue++;
-                            }
-                            if (rescue >= 10) break;
-                        }
-                        videos.sort((a, b) -> String.valueOf(b.publishedAt)
-                                .compareTo(String.valueOf(a.publishedAt)));
-                        if (adapter != null) adapter.submit(videos);
-                        biliStatus.setText("本页无新内容，已保底显示 " + rescue + " 条");
-                    } else if (added == 0 && blockedCustom > 0 && !more) {
-                        biliStatus.setText("本页内容均被屏蔽规则过滤（" + blockedCustom
-                                + " 条），换个关键词或放宽规则");
-                    }
-                    if (more && added == 0 && result.hasMore && emptyRounds < 5) {
+                    String warning = result.warning;
+                    boolean retrying = false;
+                    if (more && added == 0 && result.hasMore) {
                         emptyRounds++;
-                        if (biliList != null) biliList.postDelayed(() -> loadBili(true), 400);
+                        if (emptyRounds < 5) {
+                            // 本页全是被过滤/重复的内容：自动再翻几页（有上限，不会死循环）
+                            retrying = true;
+                            if (biliList != null) biliList.postDelayed(() -> loadBili(true), 500);
+                        }
                     } else if (added > 0) {
                         emptyRounds = 0;
                     }
+                    if (videos.isEmpty()) {
+                        biliStatus.setText(withWarning(
+                                modeText + " · 没有拿到内容，点「刷新」或检查网络", warning));
+                    } else if (added == 0 && result.hasMore && emptyRounds >= 5) {
+                        biliStatus.setText(withWarning("已加载 " + videos.size()
+                                + " 条 · 多次没有新内容，点「加载更多」重试", warning));
+                    } else if (added == 0 && result.hasMore) {
+                        biliStatus.setText(withWarning(modeText + " · 已加载 " + videos.size()
+                                + " 条 · 屏蔽 " + customBlockedTotal + " · 继续加载…", warning));
+                    } else {
+                        biliStatus.setText(withWarning(modeText + " · 已加载 " + videos.size()
+                                + " 条 · 屏蔽 " + customBlockedTotal
+                                + (result.hasMore ? "" : " · 没有更多了"), warning));
+                    }
+                    if (added == 0 && blockedCustom > 0 && !more) {
+                        biliStatus.setText("本页内容均被屏蔽规则过滤（" + blockedCustom
+                                + " 条），换个关键词或放宽规则");
+                    }
+                    updateLoadMoreView();
                 });
             } catch (Exception e) {
                 runOnUiThread(() -> {
@@ -618,6 +659,7 @@ public class MainActivity extends ComponentActivity {
                             for (Video v : cached) videoIds.add(v.id);
                             if (adapter != null) adapter.submit(videos);
                             biliStatus.setText("离线缓存 · 已加载 " + videos.size() + " 条");
+                            updateLoadMoreView();
                             return;
                         }
                     }
@@ -625,11 +667,24 @@ public class MainActivity extends ComponentActivity {
                         videos.addAll(backup);
                         if (adapter != null) adapter.submit(videos);
                     }
-                    biliStatus.setText("加载失败：" + e.getMessage());
+                    biliStatus.setText("加载失败：" + describeError(e));
+                    updateLoadMoreView();
                 });
             }
         }, "bili-load").start();
     }
+
+    private static String describeError(Exception e) {
+        if (e == null) return "未知错误";
+        String msg = e.getMessage();
+        return msg == null || msg.trim().isEmpty() ? e.getClass().getSimpleName() : msg;
+    }
+
+    private static String withWarning(String text, String warning) {
+        if (warning == null || warning.trim().isEmpty()) return text;
+        return text + " · " + warning;
+    }
+
     // ================= Mine =================
 
     private ScrollView buildMineView() {
@@ -671,18 +726,17 @@ public class MainActivity extends ComponentActivity {
             }
         });
         addMineRow(root, "崩溃日志", () -> showCrashLog());
-        addMineRow(root, "BFF 地址", () -> editBff());
+        // BFF 地址不再是普通设置项：解锁开发者选项后才出现（连点「关于」里的版本号 7 次）
+        if (sp.getBoolean("devUnlocked", false)) {
+            addMineRow(root, "开发者选项", () -> showDevOptions());
+        }
         addMineRow(root, "清除缓存与 Cookie", () -> {
             if (webF7 != null) webF7.clearCache(true);
             if (webWiki != null) webWiki.clearCache(true);
             CookieManager.getInstance().removeAllCookies(null);
             Toast.makeText(this, "已清除", Toast.LENGTH_SHORT).show();
         });
-        addMineRow(root, "关于", () -> new AlertDialog.Builder(this)
-                .setTitle("f7goods 聚合")
-                .setMessage("v" + getAppVersionName() + "\n\n周边 / Wiki 使用网页直连，视频页由自建 BFF 聚合 B 站标签内容。\nBFF：" + sp.getString("bff", ""))
-                .setPositiveButton("好", null)
-                .show());
+        addMineRow(root, "关于", () -> showAbout());
         return sv;
     }
 
@@ -692,6 +746,94 @@ public class MainActivity extends ComponentActivity {
         } catch (Exception e) {
             return "unknown";
         }
+    }
+
+    // ================= About / developer options =================
+
+    /**
+     * 关于页：只放版本与说明，不再出现 BFF 字样。
+     * 版本号连点 7 次解锁「开发者选项」（与 Android 系统「关于手机」的解锁方式一致），
+     * 聚合服务地址（BFF）只出现在开发者选项里，普通用户看不到。
+     */
+    private void showAbout() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(4), dp(20), dp(4));
+
+        TextView version = new TextView(this);
+        version.setText("v" + getAppVersionName());
+        version.setTextSize(15f);
+        version.setTextColor(getColor(R.color.accent));
+        version.setPadding(0, dp(8), 0, dp(10));
+        version.setOnClickListener(v -> onVersionTap());
+        box.addView(version);
+
+        TextView desc = new TextView(this);
+        desc.setText("周边 / Wiki 使用网页直连；视频页默认直连 B 站，按发布时间倒序加载。");
+        desc.setTextSize(13f);
+        desc.setTextColor(getColor(R.color.ink));
+        box.addView(desc);
+
+        new AlertDialog.Builder(this)
+                .setTitle("关于 f7goods 聚合")
+                .setView(box)
+                .setPositiveButton("好", null)
+                .show();
+    }
+
+    private void onVersionTap() {
+        long now = System.currentTimeMillis();
+        if (now - versionTapAt > 2000L) {
+            versionTapCount = 0;
+        }
+        versionTapAt = now;
+        versionTapCount++;
+        int left = DEV_TAPS - versionTapCount;
+        if (versionTapCount >= DEV_TAPS) {
+            versionTapCount = 0;
+            if (!sp.getBoolean("devUnlocked", false)) {
+                sp.edit().putBoolean("devUnlocked", true).apply();
+                Toast.makeText(this, "开发者选项已开启，可在「我的」中进入", Toast.LENGTH_LONG).show();
+            } else {
+                Toast.makeText(this, "开发者选项已开启", Toast.LENGTH_SHORT).show();
+            }
+            showTab(4);
+        } else if (versionTapCount >= DEV_TAPS - 3) {
+            Toast.makeText(this, "再连点 " + left + " 次开启开发者选项", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void showDevOptions() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(16), dp(4), dp(16), dp(4));
+
+        String current = sp.getString("bff", "").trim();
+        TextView summary = new TextView(this);
+        summary.setText("聚合服务（BFF）：" + (current.isEmpty() ? "未设置，直连 B 站" : current));
+        summary.setTextSize(12f);
+        summary.setTextColor(getColor(R.color.muted));
+        summary.setPadding(dp(2), dp(2), dp(2), dp(6));
+        box.addView(summary);
+
+        final AlertDialog[] holder = new AlertDialog[1];
+        addMineRow(box, "BFF 地址", () -> {
+            if (holder[0] != null) holder[0].dismiss();
+            editBff();
+        });
+        addMineRow(box, "关闭开发者选项", () -> {
+            sp.edit().putBoolean("devUnlocked", false).apply();
+            if (holder[0] != null) holder[0].dismiss();
+            showTab(4);
+            Toast.makeText(this, "开发者选项已关闭", Toast.LENGTH_SHORT).show();
+        });
+
+        holder[0] = new AlertDialog.Builder(this)
+                .setTitle("开发者选项")
+                .setView(box)
+                .setNegativeButton("关闭", null)
+                .create();
+        holder[0].show();
     }
 
     private SharedPreferences getPrefs() {
@@ -803,15 +945,26 @@ public class MainActivity extends ComponentActivity {
     }
 
     private void editBff() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(4), dp(20), dp(4));
         EditText input = new EditText(this);
         input.setText(sp.getString("bff", ""));
+        input.setHint("http://192.168.1.10:3001");
         input.setSingleLine(true);
+        box.addView(input);
+        TextView note = new TextView(this);
+        note.setText("留空表示直连 B 站；保存后视频页按新地址重新加载。");
+        note.setTextSize(11f);
+        note.setTextColor(getColor(R.color.muted));
+        box.addView(note);
         new AlertDialog.Builder(this)
                 .setTitle("BFF 地址")
-                .setView(input)
+                .setView(box)
                 .setPositiveButton("保存", (d, w) -> {
                     String value = input.getText().toString().trim();
-                    if (!value.startsWith("http")) value = "http://" + value;
+                    // 留空就是直连：不要把空值补成 "http://"
+                    if (!value.isEmpty() && !value.startsWith("http")) value = "http://" + value;
                     sp.edit().putString("bff", value).apply();
                     videos.clear();
                     loadBili(false);
@@ -1436,6 +1589,8 @@ public class MainActivity extends ComponentActivity {
         int total;
         int aiDropped;
         boolean hasMore;
+        /** 非空表示这次加载有可重试的失败（网络 / 风控 / 接口错误），不是「到底」 */
+        String warning;
     }
 
     static class DirectBili {
@@ -1452,6 +1607,12 @@ public class MainActivity extends ComponentActivity {
         static class TermResult {
             List<Video> items = new ArrayList<>();
             int aiDropped;
+            /** 接口这一页返回的原始条数（过滤前），用来判断窗口是否真的没内容了 */
+            int rawCount;
+            /** 接口给的该窗口结果总量，>=1000 表示被单 query 上限截断 */
+            int total;
+            /** 这一页里最老一条的发布时间，用作「时间游标」继续往更早翻 */
+            long minPub;
         }
 
         static class Query {
@@ -1482,51 +1643,112 @@ public class MainActivity extends ComponentActivity {
 
         private static final int FIRST_PAGE_SIZE = 30;
         private static final int NEXT_PAGE_SIZE = 40;
-        private static final Object CURSOR_LOCK = new Object();
+        /** B 站搜索单页条数（接口默认 20） */
+        private static final int PAGE_SIZE = 20;
+        /** B 站搜索单个 query 的硬上限：50 页 × 20 条 = 1000 条（实测 numResults=1000/numPages=50） */
+        private static final int RESULT_CAP = 1000;
+        private static final int MAX_PAGES = 50;
+        /** 时间窗口最早追到 2015 年（该作 2017 年上线，更早的窗口基本为空） */
+        private static final int FIRST_YEAR = 2015;
+        /** 单次「加载更多」最多请求几张接口页，避免一次拉太多触发风控 */
+        private static final int MAX_ROUNDS = 8;
+        /** 单个窗口被 1000 条上限截断时，用时间游标继续往更早翻的最大次数 */
+        private static final int MAX_CURSOR_RESTARTS = 8;
+
+        private static final Object LOCK = new Object();
+        /** 待拉取的时间窗口，按「新 → 旧」排列，全部翻了才算到底 */
+        private static final List<Window> WINDOWS = new ArrayList<>();
         private static final java.util.Set<String> EMITTED =
                 java.util.Collections.synchronizedSet(new java.util.HashSet<>());
-        private static int cursor = 0;
+        private static volatile int generation = 0;
         private static String loginCookie = null;
 
         static void setLoginCookie(String cookie) {
             loginCookie = (cookie == null || cookie.trim().isEmpty()) ? null : cookie;
         }
 
-        static Result fetch(String category, boolean blockAi, int page, boolean newestFirst) throws Exception {
-            final int safePage = Math.max(1, page);
-            if (safePage <= 1) {
-                synchronized (EMITTED) {
-                    EMITTED.clear();
-                }
-                synchronized (CURSOR_LOCK) {
-                    cursor = 1;
+        /** 一个时间窗口（[begin, end]，B 站 pubtime_begin_s/pubtime_end_s）里的翻页状态 */
+        static class Window {
+            final long begin;
+            final long end;
+            int page = 1;
+            int restarts = 0;
+
+            Window(long begin, long end, int restarts) {
+                this.begin = begin;
+                this.end = end;
+                this.restarts = restarts;
+            }
+        }
+
+        private static long monthStart(int year, int month) {
+            java.util.Calendar c = java.util.Calendar.getInstance(
+                    java.util.TimeZone.getTimeZone("Asia/Shanghai"));
+            c.clear();
+            c.set(year, month - 1, 1, 0, 0, 0);
+            return c.getTimeInMillis() / 1000L;
+        }
+
+        /**
+         * 按月切时间窗口（新 → 旧）。单 query 最多只能翻到 1000 条，按月分窗后每个窗口
+         * 都有独立的 page 1..50，才能一直翻到更早的内容；当前月窗口留到明天，避免漏新视频。
+         */
+        private static void resetWindows() {
+            synchronized (LOCK) {
+                generation++;
+                EMITTED.clear();
+                WINDOWS.clear();
+                java.util.Calendar now = java.util.Calendar.getInstance(
+                        java.util.TimeZone.getTimeZone("Asia/Shanghai"));
+                int year = now.get(java.util.Calendar.YEAR);
+                int month = now.get(java.util.Calendar.MONTH) + 1;
+                long nowSec = System.currentTimeMillis() / 1000L;
+                for (int y = year; y >= FIRST_YEAR; y--) {
+                    int lastMonth = (y == year) ? month : 12;
+                    for (int m = lastMonth; m >= 1; m--) {
+                        long begin = monthStart(y, m);
+                        long end;
+                        if (y == year && m == month) {
+                            end = Math.max(nowSec + 86400L, begin + 86400L);
+                        } else if (m == 12) {
+                            end = monthStart(y + 1, 1);
+                        } else {
+                            end = monthStart(y, m + 1);
+                        }
+                        WINDOWS.add(new Window(begin, end, 0));
+                    }
                 }
             }
+        }
+
+        static Result fetch(String category, boolean blockAi, int page, boolean newestFirst) throws Exception {
+            final int safePage = Math.max(1, page);
+            if (safePage <= 1) resetWindows();
+            final int myGeneration = generation;
             final int limit = safePage <= 1 ? FIRST_PAGE_SIZE : NEXT_PAGE_SIZE;
 
             List<Video> pool = new ArrayList<>();
             int aiDropped = 0;
-            boolean reachedEnd = false;
+            String warning = null;
             int rounds = 0;
-            while (pool.size() < limit && rounds < 15) {
-                int searchPage;
-                synchronized (CURSOR_LOCK) {
-                    searchPage = cursor;
-                    if (searchPage > 50) {
-                        reachedEnd = true;
-                        break;
-                    }
-                    cursor = searchPage + 1;
+            while (rounds < MAX_ROUNDS && pool.size() < limit && myGeneration == generation) {
+                Window w;
+                synchronized (LOCK) {
+                    if (WINDOWS.isEmpty()) break;
+                    w = WINDOWS.get(0);
                 }
-                TermResult tr = fetchQuery(
-                        new Query(TERMS[0], 0, 0, searchPage), blockAi, newestFirst);
-                aiDropped += tr.aiDropped;
-                if (tr.items.isEmpty()) {
-                    reachedEnd = true;
+                TermResult tr;
+                try {
+                    tr = fetchQuery(new Query(TERMS[0], w.begin, w.end, w.page), blockAi, newestFirst);
+                } catch (Exception e) {
+                    // 网络 / 风控失败：窗口与页码原地保留，下次刷新的还是这一页，不当成「到底」
+                    warning = describeError(e);
                     break;
                 }
+                rounds++;
+                if (myGeneration != generation) break;
+                aiDropped += tr.aiDropped;
                 for (Video v : tr.items) {
-                    if (pool.size() >= limit) break;
                     if (!isRelevant(v)) continue;
                     if (!"all".equals(category) && !category.equals(v.category)) continue;
                     boolean fresh;
@@ -1535,69 +1757,108 @@ public class MainActivity extends ComponentActivity {
                     }
                     if (fresh) pool.add(v);
                 }
-                rounds++;
+
+                int pages = tr.total > 0
+                        ? Math.min(MAX_PAGES, (tr.total + PAGE_SIZE - 1) / PAGE_SIZE)
+                        : MAX_PAGES;
+                boolean lastPage = tr.rawCount == 0 || w.page >= pages;
+                if (!lastPage) {
+                    w.page++;
+                    continue;
+                }
+
+                // 这个窗口翻完了。若正好撞上 1000 条上限，用「本页最老一条」当游标继续往更早翻。
+                boolean capped = tr.total >= RESULT_CAP && w.page >= MAX_PAGES;
+                boolean moved = false;
+                if (capped && tr.minPub > 0 && tr.minPub > w.begin + 60L && tr.minPub < w.end
+                        && w.restarts < MAX_CURSOR_RESTARTS) {
+                    synchronized (LOCK) {
+                        if (!WINDOWS.isEmpty() && WINDOWS.get(0) == w) {
+                            WINDOWS.set(0, new Window(w.begin, tr.minPub, w.restarts + 1));
+                        }
+                    }
+                    moved = true;
+                }
+                if (capped && !moved) {
+                    warning = "B 站接口在该时间段达到 1000 条上限，更早部分已跳过";
+                }
+                if (!moved) {
+                    synchronized (LOCK) {
+                        if (!WINDOWS.isEmpty() && WINDOWS.get(0) == w) WINDOWS.remove(0);
+                    }
+                }
             }
 
             Result r = new Result();
             r.items = pool;
             r.total = pool.size();
             r.aiDropped = aiDropped;
-            r.hasMore = !reachedEnd && !pool.isEmpty();
+            r.warning = warning;
+            r.hasMore = !WINDOWS.isEmpty();
             return r;
         }
-        private static TermResult fetchQuery(Query q, boolean blockAi, boolean newestFirst) {
+        private static TermResult fetchQuery(Query q, boolean blockAi, boolean newestFirst) throws Exception {
             TermResult tr = new TermResult();
+            String url = API + "?search_type=video&page=" + q.page
+                    + "&order=" + (newestFirst ? "pubdate" : "totalrank")
+                    + "&page_size=" + PAGE_SIZE
+                    + (q.begin > 0
+                    ? "&pubtime_begin_s=" + q.begin + "&pubtime_end_s=" + q.end
+                    : "")
+                    + "&keyword=" + URLEncoder.encode(q.term, "UTF-8");
+            String cookie = loginCookie != null ? loginCookie : fetchCookie();
+            String body;
             try {
-                String url = API + "?search_type=video&page=" + q.page
-                        + "&order=" + (newestFirst ? "pubdate" : "totalrank")
-                        + (q.begin > 0
-                        ? "&pubtime_begin_s=" + q.begin + "&pubtime_end_s=" + q.end
-                        : "")
-                        + "&keyword=" + URLEncoder.encode(q.term, "UTF-8");
-                String cookie = loginCookie != null ? loginCookie : fetchCookie();
-                String body;
-                try {
-                    body = request(url, cookie);
-                } catch (Exception first) {
-                    Thread.sleep(1200);
-                    cookie = fetchCookie();
-                    body = request(url, cookie);
-                }
-                JSONObject o = new JSONObject(body);
-                if (o.optInt("code") != 0) return tr;
-                JSONObject data = o.optJSONObject("data");
-                JSONArray arr = data == null ? null : data.optJSONArray("result");
-                if (arr == null) return tr;
+                body = request(url, cookie);
+            } catch (Exception first) {
+                Thread.sleep(800);
+                cookie = fetchCookie();
+                body = request(url, cookie);
+            }
+            JSONObject o = new JSONObject(body);
+            int code = o.optInt("code");
+            if (code != 0) {
+                throw new Exception("B 站搜索返回 " + code
+                        + (code == -412 ? "（风控限流）" : "") + " " + o.optString("message"));
+            }
+            JSONObject data = o.optJSONObject("data");
+            if (data == null) return tr;
+            tr.total = data.optInt("numResults", 0);
+            JSONArray arr = data.optJSONArray("result");
+            if (arr == null) return tr;
+            tr.rawCount = arr.length();
 
-                for (int i = 0; i < arr.length(); i++) {
-                    JSONObject raw = arr.getJSONObject(i);
-                    Video v = new Video();
-                    String bvid = raw.optString("bvid");
-                    v.id = "bili:" + (bvid.isEmpty() ? String.valueOf(raw.optLong("aid")) : bvid);
-                    v.title = strip(raw.optString("title"));
-                    v.author = raw.optString("author");
-                    long pub = raw.optLong("pubdate");
-                    v.publishedAt = pub > 0 ? iso(pub) : "";
-                    v.url = bvid.isEmpty() ? raw.optString("arcurl")
-                            : "https://www.bilibili.com/video/" + bvid;
-                    String pic = raw.optString("pic");
-                    v.cover = pic.startsWith("//") ? "https:" + pic : pic;
-                    v.duration = raw.optString("duration");
-                    v.play = raw.optInt("play");
-                    v.tags = raw.optString("tag");
-                    v.typename = raw.optString("typename");
-                    v.category = classify(v.title, v.tags, v.typename);
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject raw = arr.getJSONObject(i);
+                long pub = raw.optLong("pubdate");
+                if (pub > 0 && (tr.minPub == 0 || pub < tr.minPub)) tr.minPub = pub;
+                Video v = new Video();
+                String bvid = raw.optString("bvid");
+                v.id = "bili:" + (bvid.isEmpty() ? String.valueOf(raw.optLong("aid")) : bvid);
+                v.title = strip(raw.optString("title"));
+                v.author = raw.optString("author");
+                v.publishedAt = pub > 0 ? iso(pub) : "";
+                v.url = bvid.isEmpty() ? raw.optString("arcurl")
+                        : "https://www.bilibili.com/video/" + bvid;
+                String pic = raw.optString("pic");
+                v.cover = pic.startsWith("//") ? "https:" + pic : pic;
+                v.duration = raw.optString("duration");
+                v.play = raw.optInt("play");
+                v.tags = raw.optString("tag");
+                v.typename = raw.optString("typename");
+                v.category = classify(v.title, v.tags, v.typename);
 
-                    String haystack = v.title + " " + v.tags + " " + raw.optString("description");
-                    boolean fanQuery = q.term.contains("同人") || q.term.contains("手书") || q.term.contains("MMD");
-                    String hayLower = norm(haystack);
-                    boolean fanTag = hayLower.contains("同人") || hayLower.contains("手书")
-                            || hayLower.contains("mmd") || hayLower.contains("二创") || hayLower.contains("绘画");
-                    if (!containsTerm(haystack) && !(fanQuery && fanTag)) continue;
-                    if (blockAi && looksAi(haystack)) { tr.aiDropped++; continue; }
-                    tr.items.add(v);
+                String haystack = v.title + " " + v.tags + " " + raw.optString("description");
+                boolean fanQuery = q.term.contains("同人") || q.term.contains("手书") || q.term.contains("MMD");
+                String hayLower = norm(haystack);
+                boolean fanTag = hayLower.contains("同人") || hayLower.contains("手书")
+                        || hayLower.contains("mmd") || hayLower.contains("二创") || hayLower.contains("绘画");
+                if (!containsTerm(haystack) && !(fanQuery && fanTag)) continue;
+                if (blockAi && looksAi(haystack)) {
+                    tr.aiDropped++;
+                    continue;
                 }
-            } catch (Exception ignored) {
+                tr.items.add(v);
             }
             return tr;
         }
@@ -1684,8 +1945,11 @@ public class MainActivity extends ComponentActivity {
 
     static class BiliApi {
         static Result fetch(String base, String category, boolean blockAi, int cursor) throws Exception {
+            // 把游标真正带给 BFF：之前算出了 offset 却没放进 URL，服务端每次只能返回第一页，
+            // 客户端又永远拿不到 hasMore，于是 BFF 模式只能加载 40 条。
             String url = base + "/agg/feed?source=bilibili&limit=40&category=" + category
-                    + "&blockAi=" + (blockAi ? "1" : "0");
+                    + "&blockAi=" + (blockAi ? "1" : "0")
+                    + "&cursor=" + cursor + "&page=" + (cursor / 40 + 1);
             HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
             conn.setConnectTimeout(8000);
             conn.setReadTimeout(20000);
@@ -1706,6 +1970,21 @@ public class MainActivity extends ComponentActivity {
                     r.items.add(Video.fromJson(items.getJSONObject(i)));
                 }
             }
+            // 服务端给了分页字段就按它的；没给就按「满 40 条认为还有下一页」的保守估计，
+            // 真到底时由上层把「没有更多了」显示出来，不会静默停住。
+            boolean hasMore;
+            if (o.has("has_more")) {
+                hasMore = o.optBoolean("has_more");
+            } else if (o.has("hasMore")) {
+                hasMore = o.optBoolean("hasMore");
+            } else if (o.has("next")) {
+                Object next = o.opt("next");
+                hasMore = next != null && next != JSONObject.NULL
+                        && !"".equals(String.valueOf(next));
+            } else {
+                hasMore = r.items.size() >= 40;
+            }
+            r.hasMore = hasMore;
             return r;
         }
 
