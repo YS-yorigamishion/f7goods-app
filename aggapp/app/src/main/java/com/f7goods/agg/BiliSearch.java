@@ -78,9 +78,15 @@ final class BiliSearch {
     /** 每批：首批 20 条，之后 30 条 */
     static MainActivity.Result fetch(String category, boolean blockAi, int page) throws Exception {
         final int limit = page <= 1 ? 20 : 30;
+        final int safePage = Math.max(1, page);
+        if (safePage <= 1) {
+            // 首屏重新开始：清掉上一轮的已发集合，否则翻到第二屏时会把老结果当成“无新增”
+            synchronized (EMITTED) {
+                EMITTED.clear();
+            }
+        }
         List<MainActivity.Video> pool = new ArrayList<>();
         Set<String> seen = new HashSet<>();
-        final int safePage = Math.max(1, page);
 
         List<Future<List<MainActivity.Video>>> futures = new ArrayList<>();
         for (final String term : TERMS) {
