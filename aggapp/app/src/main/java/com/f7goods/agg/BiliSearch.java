@@ -76,7 +76,8 @@ final class BiliSearch {
     }
 
     /** 每批：首批 20 条，之后 30 条 */
-    static MainActivity.Result fetch(String category, boolean blockAi, int page) throws Exception {
+    static MainActivity.Result fetch(String category, boolean blockAi, int page,
+                                     MainActivity.LoadToken token) throws Exception {
         final int limit = page <= 1 ? 20 : 30;
         final int safePage = Math.max(1, page);
         if (safePage <= 1) {
@@ -92,7 +93,7 @@ final class BiliSearch {
         for (final String term : TERMS) {
             futures.add(POOL.submit(() -> {
                 List<MainActivity.Video> out = new ArrayList<>();
-                JSONArray arr = searchPage(term, safePage);
+                JSONArray arr = searchPage(term, safePage, token);
                 if (arr == null) return out;
                 for (int i = 0; i < arr.length(); i++) {
                     JSONObject item = arr.optJSONObject(i);
@@ -106,13 +107,22 @@ final class BiliSearch {
         }
 
         int aiDropped = 0;
+        Exception failure = null;
         for (Future<List<MainActivity.Video>> f : futures) {
             List<MainActivity.Video> list;
             try {
                 list = f.get();
+            } catch (java.util.concurrent.ExecutionException e) {
+                Throwable cause = e.getCause();
+                if (cause instanceof Bili412Exception) throw (Bili412Exception) cause;
+                if (cause instanceof LoadCancelledException) throw (LoadCancelledException) cause;
+                failure = cause instanceof Exception ? (Exception) cause : e;
+                continue;
             } catch (Exception e) {
+                failure = e;
                 continue;
             }
+            token.check();
             for (MainActivity.Video v : list) {
                 boolean fresh;
                 synchronized (EMITTED) {
@@ -130,6 +140,9 @@ final class BiliSearch {
         List<MainActivity.Video> items = pool.size() > limit
                 ? new ArrayList<>(pool.subList(0, limit))
                 : pool;
+        if (items.isEmpty() && failure != null) {
+            throw failure;
+        }
 
         MainActivity.Result r = new MainActivity.Result();
         r.items = items;
@@ -214,8 +227,9 @@ final class BiliSearch {
 
     // ================= 搜索 =================
 
-    private static JSONArray searchPage(String term, int page) throws Exception {
-        ensureKeys();
+    private static JSONArray searchPage(String term, int page,
+                                        MainActivity.LoadToken token) throws Exception {
+        ensureKeys(token);
         long wts = System.currentTimeMillis() / 1000L;
         Map<String, Object> params = new LinkedHashMap<>();
         params.put("search_type", "video");
@@ -228,20 +242,24 @@ final class BiliSearch {
 
         String query = sign(params, wts);
         String url = "https://api.bilibili.com/x/web-interface/wbi/search/type?" + query;
-        JSONObject o = getJson(url, term);
-        if (o.optInt("code") != 0) {
-            throw new Exception("search " + o.optInt("code") + " " + o.optString("message"));
+        JSONObject o = getJson(url, term, token);
+        int code = o.optInt("code");
+        if (code == -412) {
+            throw new Bili412Exception("B 站 wbi 搜索返回 -412（风控限流）");
+        }
+        if (code != 0) {
+            throw new Exception("search " + code + " " + o.optString("message"));
         }
         JSONObject data = o.optJSONObject("data");
         if (data != null && data.opt("v_voucher") != null) {
-            throw new Exception("触发风控，请稍后再试");
+            throw new Bili412Exception("触发风控，请稍后再试");
         }
         return data == null ? null : data.optJSONArray("result");
     }
 
-    private static synchronized void ensureKeys() throws Exception {
+    private static synchronized void ensureKeys(MainActivity.LoadToken token) throws Exception {
         if (imgKey != null && System.currentTimeMillis() < keyExpire) return;
-        JSONObject o = getJsonRaw("https://api.bilibili.com/x/web-interface/nav");
+        JSONObject o = getJsonRaw("https://api.bilibili.com/x/web-interface/nav", token);
         JSONObject data = o.optJSONObject("data");
         JSONObject wbi = data == null ? null : data.optJSONObject("wbi_img");
         if (wbi == null) throw new Exception("获取 wbi key 失败");
@@ -269,7 +287,11 @@ final class BiliSearch {
     }
 
     static String signParams(Map<String, Object> params) throws Exception {
-        ensureKeys();
+        return signParams(params, new MainActivity.LoadToken(0));
+    }
+
+    static String signParams(Map<String, Object> params, MainActivity.LoadToken token) throws Exception {
+        ensureKeys(token);
         long wts = System.currentTimeMillis() / 1000L;
         return sign(params, wts);
     }
@@ -300,11 +322,12 @@ final class BiliSearch {
     // ================= 网络 =================
 
 
-    private static synchronized String cookieHeader() {
+    private static synchronized String cookieHeader(MainActivity.LoadToken token) throws Exception {
         if (LOGIN_COOKIE != null) return LOGIN_COOKIE;
         if (COOKIE != null) return COOKIE;
+        HttpURLConnection conn = (HttpURLConnection) new URL("https://www.bilibili.com/").openConnection();
+        token.attach(conn);
         try {
-            HttpURLConnection conn = (HttpURLConnection) new URL("https://www.bilibili.com/").openConnection();
             conn.setConnectTimeout(6000);
             conn.setReadTimeout(6000);
             conn.setRequestProperty("User-Agent", UA);
@@ -323,35 +346,66 @@ final class BiliSearch {
                     : "buvid3=" + UUID.randomUUID().toString().replace("-", "").toUpperCase() + "infoc";
         } catch (Exception e) {
             COOKIE = "buvid3=" + UUID.randomUUID().toString().replace("-", "").toUpperCase() + "infoc";
+        } finally {
+            token.detach(conn);
+            try {
+                conn.disconnect();
+            } catch (Exception ignored) {
+            }
         }
         return COOKIE;
     }
 
-    private static JSONObject getJson(String url, String keyword) throws Exception {
+    private static JSONObject getJson(String url, String keyword,
+                                      MainActivity.LoadToken token) throws Exception {
         HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
-        conn.setConnectTimeout(8000);
-        conn.setReadTimeout(15000);
-        conn.setRequestProperty("User-Agent", UA);
-        conn.setRequestProperty("Referer",
-                "https://search.bilibili.com/video?keyword=" + URLEncoder.encode(keyword, "UTF-8"));
-        conn.setRequestProperty("Origin", "https://search.bilibili.com");
-        conn.setRequestProperty("Accept", "application/json");
-        conn.setRequestProperty("Cookie", cookieHeader());
-        int code = conn.getResponseCode();
-        InputStream in = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
-        return new JSONObject(readAll(in));
+        token.attach(conn);
+        try {
+            conn.setConnectTimeout(8000);
+            conn.setReadTimeout(15000);
+            conn.setRequestProperty("User-Agent", UA);
+            conn.setRequestProperty("Referer",
+                    "https://search.bilibili.com/video?keyword=" + URLEncoder.encode(keyword, "UTF-8"));
+            conn.setRequestProperty("Origin", "https://search.bilibili.com");
+            conn.setRequestProperty("Accept", "application/json");
+            conn.setRequestProperty("Cookie", cookieHeader(token));
+            int code = conn.getResponseCode();
+            InputStream in = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
+            String body = readAll(in);
+            if (code == 412) throw new Bili412Exception("B 站 wbi 搜索 HTTP 412");
+            if (code >= 400) throw new HttpStatusException(code, "B 站 wbi 搜索");
+            return new JSONObject(body);
+        } finally {
+            token.detach(conn);
+            try {
+                conn.disconnect();
+            } catch (Exception ignored) {
+            }
+        }
     }
 
-    private static JSONObject getJsonRaw(String url) throws Exception {
+    private static JSONObject getJsonRaw(String url, MainActivity.LoadToken token) throws Exception {
         HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
-        conn.setConnectTimeout(8000);
-        conn.setReadTimeout(12000);
-        conn.setRequestProperty("User-Agent", UA);
-        conn.setRequestProperty("Referer", "https://www.bilibili.com/");
-        conn.setRequestProperty("Cookie", cookieHeader());
-        int code = conn.getResponseCode();
-        InputStream in = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
-        return new JSONObject(readAll(in));
+        token.attach(conn);
+        try {
+            conn.setConnectTimeout(8000);
+            conn.setReadTimeout(12000);
+            conn.setRequestProperty("User-Agent", UA);
+            conn.setRequestProperty("Referer", "https://www.bilibili.com/");
+            conn.setRequestProperty("Cookie", cookieHeader(token));
+            int code = conn.getResponseCode();
+            InputStream in = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
+            String body = readAll(in);
+            if (code == 412) throw new Bili412Exception("B 站 wbi 接口 HTTP 412");
+            if (code >= 400) throw new HttpStatusException(code, "B 站 wbi 接口");
+            return new JSONObject(body);
+        } finally {
+            token.detach(conn);
+            try {
+                conn.disconnect();
+            } catch (Exception ignored) {
+            }
+        }
     }
 
     private static String readAll(InputStream in) throws Exception {
