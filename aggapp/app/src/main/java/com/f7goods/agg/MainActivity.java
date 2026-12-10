@@ -6,6 +6,7 @@ import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import dagger.hilt.android.AndroidEntryPoint;
 import android.app.AlertDialog;
+import android.app.Dialog;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -13,12 +14,15 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
 import android.net.Uri;
 import android.os.Bundle;
 import android.util.LruCache;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowManager;
 import android.webkit.CookieManager;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
@@ -26,6 +30,7 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.BaseAdapter;
+import android.widget.CompoundButton;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
@@ -35,6 +40,7 @@ import android.widget.ListView;
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 import android.widget.ScrollView;
+import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -98,7 +104,12 @@ public class MainActivity extends ComponentActivity {
     private TextView biliLoginBtn;
     private boolean lastLoggedIn = false;
     private BiliRvAdapter adapter;
+    /** 已加载的完整列表：屏蔽规则只过滤视图，不删这里的数据 */
     private final List<Video> videos = new ArrayList<>();
+    /** 当前实际展示的列表（videos 按规则过滤后的视图） */
+    private final List<Video> visibleVideos = new ArrayList<>();
+    /** 当前被规则过滤掉的条目及原因，供「查看已屏蔽」使用 */
+    private final List<BlockRules.Decision> blockedDecisions = new ArrayList<>();
     private final java.util.Set<String> videoIds = new java.util.HashSet<>();
     private int biliPage = 1;
     private int loadSeq = 0;
@@ -108,13 +119,22 @@ public class MainActivity extends ComponentActivity {
     private boolean biliHasMore = false;
     private boolean pendingBiliRefresh = false;
     private boolean autoPaused = false;
-    private int customBlockedTotal = 0;
-    private int aiBlockedTotal = 0;
     private long lastLoadAt = 0L;
     private TextView loadMoreView;
     private String category = "all";
-    private boolean blockAi = true;
     private SharedPreferences sp;
+    private BlockRules blockRules;
+    private String statusMode = "";
+    private String statusWarning = null;
+    private View snackbar;
+    private Dialog blockSheet;
+    private LinearLayout blockSheetBox;
+    private Dialog blockedListDialog;
+    private LinearLayout blockedListBox;
+    private EditText sheetKwAny;
+    private EditText sheetKwTitle;
+    private String draftKwAny = null;
+    private String draftKwTitle = null;
     private ValueCallback<Uri[]> fileCallback;
     private View overlayPage;
     private long backAt = 0L;
@@ -128,10 +148,9 @@ public class MainActivity extends ComponentActivity {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
         sp = getSharedPreferences("agg", MODE_PRIVATE);
-        blockAi = sp.getBoolean("blockAi", true);
-        if (!sp.contains("blockWords")) {
-            sp.edit().putString("blockWords", "单机,破解").apply();
-        }
+        blockRules = new BlockRules(sp);
+        // 老配置（blockWords / blockTitleWords / blockAi）会在这里迁移到新键，读不到老值用默认值兜底
+        blockRules.ensureMigrated();
 
         content = findViewById(R.id.content);
         settingsLauncher = registerForActivityResult(
@@ -176,6 +195,7 @@ public class MainActivity extends ComponentActivity {
                 pendingBiliRefresh = false;
                 loadBili(false);
             }
+            maybeShowLongPressTip();
         } else if (index == 3) {
             target = com.huanchengfly.tieba.post.EmbeddedForumHostKt.createEmbeddedForumView(this);
         } else {
@@ -342,7 +362,7 @@ public class MainActivity extends ComponentActivity {
         blockBtn.setTextSize(12f);
         blockBtn.setTextColor(getColor(R.color.accent));
         blockBtn.setPadding(dp(10), dp(8), dp(10), dp(8));
-        blockBtn.setOnClickListener(v -> editBlocks());
+        blockBtn.setOnClickListener(v -> showBlockSettings());
         header.addView(blockBtn);
 
         TextView refreshBtn = new TextView(this);
@@ -387,6 +407,16 @@ public class MainActivity extends ComponentActivity {
             @Override
             public void onOpen(Video v) {
                 openDetail(v.url, v.title);
+            }
+
+            @Override
+            public void onBlockTag(String tag) {
+                confirmBlockTag(tag);
+            }
+
+            @Override
+            public void onBlockAuthor(Video v) {
+                confirmBlockAuthor(v);
             }
         });
         biliList.setAdapter(adapter);
@@ -452,11 +482,10 @@ public class MainActivity extends ComponentActivity {
         addChip("游戏视频", category.equals("game"), () -> { category = "game"; rebuildChips(); loadBili(false); });
         addChip("同人视频", category.equals("fanwork"), () -> { category = "fanwork"; rebuildChips(); loadBili(false); });
         addChip("其他", category.equals("other"), () -> { category = "other"; rebuildChips(); loadBili(false); });
-        addChip(blockAi ? "已屏蔽 AI" : "显示 AI", blockAi, () -> {
-            blockAi = !blockAi;
-            sp.edit().putBoolean("blockAi", blockAi).apply();
+        addChip(blockRules.isBlockAi() ? "已屏蔽 AI" : "显示 AI", blockRules.isBlockAi(), () -> {
+            blockRules.setBlockAi(!blockRules.isBlockAi());
             rebuildChips();
-            loadBili(false);
+            applyBlockFilter();
         });
     }
 
@@ -539,12 +568,12 @@ public class MainActivity extends ComponentActivity {
         } else {
             page = 1;
             biliPage = 1;
-            customBlockedTotal = 0;
-            aiBlockedTotal = 0;
             emptyRounds = 0;
             autoPaused = false;
             videos.clear();
             videoIds.clear();
+            visibleVideos.clear();
+            blockedDecisions.clear();
             if (adapter != null) adapter.submit(new ArrayList<>());
             biliStatus.setText("加载中…");
         }
@@ -559,7 +588,8 @@ public class MainActivity extends ComponentActivity {
                     // 失败时不再把空结果当成「到底」，也不切到 wbi 的另一套页码
                     // （两套页码错位会把已显示的内容再拿一遍，表现成静默停住）。
                     try {
-                        r = DirectBili.fetch(category, blockAi, page, newestFirst);
+                        // AI 内容不再在抓取阶段丢弃：保留完整列表，交给客户端规则统一过滤
+                        r = DirectBili.fetch(category, false, page, newestFirst);
                         mode = "B 站抓取";
                     } catch (Exception directError) {
                         if (page > 1) {
@@ -570,20 +600,21 @@ public class MainActivity extends ComponentActivity {
                             mode = "B 站抓取";
                         } else {
                             // 首屏失败才换 wbi 签名接口兜底；后续页继续用同一套游标重试
-                            r = BiliSearch.fetch(category, blockAi, page);
+                            r = BiliSearch.fetch(category, false, page);
                             mode = "抓取失败，已用 wbi";
                         }
                     }
                 } else {
                     try {
-                        r = BiliApi.fetch(base, category, blockAi, (page - 1) * 40);
+                        // 让 BFF 原样返回，AI 过滤同样放在客户端，保证「查看已屏蔽」能看到原因
+                        r = BiliApi.fetch(base, category, false, (page - 1) * 40);
                         mode = "BFF " + base;
                     } catch (Exception bffError) {
                         try {
-                            r = DirectBili.fetch(category, blockAi, page, newestFirst);
+                            r = DirectBili.fetch(category, false, page, newestFirst);
                             mode = "BFF 不可用，已直连 B 站";
                         } catch (Exception directError) {
-                            r = BiliSearch.fetch(category, blockAi, page);
+                            r = BiliSearch.fetch(category, false, page);
                             mode = "BFF 与抓取均失败，已用搜索接口";
                         }
                     }
@@ -593,15 +624,8 @@ public class MainActivity extends ComponentActivity {
                 runOnUiThread(() -> {
                     if (seq != loadSeq) return;
                     loadingMore = false;
-                    String[] anyWords = splitWords(sp.getString("blockWords", ""));
-                    String[] titleWords = splitWords(sp.getString("blockTitleWords", ""));
-                    int blockedCustom = 0;
                     int added = 0;
                     for (Video v : result.items) {
-                        if (isBlockedVideo(v, anyWords, titleWords)) {
-                            blockedCustom++;
-                            continue;
-                        }
                         if (videoIds.add(v.id)) {
                             videos.add(v);
                             added++;
@@ -609,44 +633,33 @@ public class MainActivity extends ComponentActivity {
                     }
                     videos.sort((a, b) -> String.valueOf(b.publishedAt)
                             .compareTo(String.valueOf(a.publishedAt)));
-                    if (adapter != null) adapter.submit(videos);
                     if (!videos.isEmpty()) VideoCache.save(MainActivity.this, videos);
-                    customBlockedTotal += blockedCustom;
-                    aiBlockedTotal += result.aiDropped;
                     biliPage = page;
                     biliHasMore = result.hasMore;
                     lastLoadAt = System.currentTimeMillis();
-                    String warning = result.warning;
-                    boolean retrying = false;
+                    statusMode = modeText;
+                    statusWarning = result.warning;
                     if (more && added == 0 && result.hasMore) {
                         emptyRounds++;
                         if (emptyRounds < 5) {
-                            // 本页全是被过滤/重复的内容：自动再翻几页（有上限，不会死循环）
-                            retrying = true;
+                            // 本页全是重复/被接口过滤的内容：自动再翻几页（有上限，不会死循环）
                             if (biliList != null) biliList.postDelayed(() -> loadBili(true), 500);
                         }
                     } else if (added > 0) {
                         emptyRounds = 0;
                     }
-                    if (videos.isEmpty()) {
+                    String extra = null;
+                    if (added == 0 && result.hasMore && emptyRounds >= 5) {
+                        extra = "多次没有新内容，点「加载更多」重试";
+                    }
+                    applyBlockFilter();
+                    if (videos.isEmpty() && biliStatus != null) {
                         biliStatus.setText(withWarning(
-                                modeText + " · 没有拿到内容，点「刷新」或检查网络", warning));
-                    } else if (added == 0 && result.hasMore && emptyRounds >= 5) {
-                        biliStatus.setText(withWarning("已加载 " + videos.size()
-                                + " 条 · 多次没有新内容，点「加载更多」重试", warning));
-                    } else if (added == 0 && result.hasMore) {
-                        biliStatus.setText(withWarning(modeText + " · 已加载 " + videos.size()
-                                + " 条 · 屏蔽 " + customBlockedTotal + " · 继续加载…", warning));
-                    } else {
-                        biliStatus.setText(withWarning(modeText + " · 已加载 " + videos.size()
-                                + " 条 · 屏蔽 " + customBlockedTotal
-                                + (result.hasMore ? "" : " · 没有更多了"), warning));
+                                (statusMode.isEmpty() ? "" : statusMode + " · ")
+                                        + "没有拿到内容，点「刷新」或检查网络", statusWarning));
+                    } else if (extra != null) {
+                        updateBiliStatus(extra);
                     }
-                    if (added == 0 && blockedCustom > 0 && !more) {
-                        biliStatus.setText("本页内容均被屏蔽规则过滤（" + blockedCustom
-                                + " 条），换个关键词或放宽规则");
-                    }
-                    updateLoadMoreView();
                 });
             } catch (Exception e) {
                 runOnUiThread(() -> {
@@ -657,21 +670,68 @@ public class MainActivity extends ComponentActivity {
                         if (!cached.isEmpty()) {
                             videos.addAll(cached);
                             for (Video v : cached) videoIds.add(v.id);
-                            if (adapter != null) adapter.submit(videos);
-                            biliStatus.setText("离线缓存 · 已加载 " + videos.size() + " 条");
+                            statusMode = "离线缓存";
+                            statusWarning = null;
+                            applyBlockFilter();
                             updateLoadMoreView();
                             return;
                         }
                     }
                     if (videos.isEmpty() && !backup.isEmpty()) {
                         videos.addAll(backup);
-                        if (adapter != null) adapter.submit(videos);
+                        applyBlockFilter();
                     }
                     biliStatus.setText("加载失败：" + describeError(e));
                     updateLoadMoreView();
                 });
             }
         }, "bili-load").start();
+    }
+
+    /**
+     * 用当前规则重新过滤「已加载的完整列表」。增删规则、撤销、恢复白名单都只走这里，
+     * 不重新请求；同时产出过滤结果和被过滤原因，列表与「查看已屏蔽」共用一份判定。
+     */
+    private void applyBlockFilter() {
+        if (biliStatus == null) return;
+        blockedDecisions.clear();
+        visibleVideos.clear();
+        for (Video v : videos) {
+            BlockRules.Decision d = blockRules.evaluate(v);
+            if (d.blocked()) {
+                blockedDecisions.add(d);
+            } else {
+                visibleVideos.add(v);
+            }
+        }
+        if (adapter != null) adapter.submit(visibleVideos);
+        updateBiliStatus(null);
+        updateLoadMoreView();
+    }
+
+    /** 状态栏固定展示「已加载 N · 屏蔽 M」，其余提示作为附加信息。 */
+    private void updateBiliStatus(String extra) {
+        if (biliStatus == null) return;
+        if (videos.isEmpty()) {
+            return;
+        }
+        StringBuilder sb = new StringBuilder();
+        if (statusMode != null && !statusMode.isEmpty()) sb.append(statusMode).append(" · ");
+        sb.append("已加载 ").append(videos.size()).append(" 条");
+        sb.append(" · 屏蔽 ").append(blockedDecisions.size());
+        if (loadingMore) {
+            sb.append(" · 继续加载…");
+        } else if (!biliHasMore) {
+            sb.append(" · 没有更多了");
+        }
+        if (extra != null && !extra.isEmpty()) sb.append(" · ").append(extra);
+        biliStatus.setText(withWarning(sb.toString(), statusWarning));
+    }
+
+    private void maybeShowLongPressTip() {
+        if (blockRules == null || blockRules.isTipShown()) return;
+        blockRules.markTipShown();
+        Toast.makeText(this, "长按标签或作者可屏蔽，底部可撤销", Toast.LENGTH_LONG).show();
     }
 
     private static String describeError(Exception e) {
@@ -702,7 +762,7 @@ public class MainActivity extends ComponentActivity {
         root.addView(title);
 
         addMineRow(root, "收藏夹", () -> openFavorites());
-        addMineRow(root, "屏蔽关键词", () -> editBlocks());
+        addMineRow(root, "屏蔽管理", () -> showBlockSettings());
         addMineRow(root, "贴吧设置", () -> {
             showTab(4);
             Intent intent = new Intent();
@@ -871,63 +931,569 @@ public class MainActivity extends ComponentActivity {
                 .show();
     }
 
-    private void editBlocks() {
+    // ================= 屏蔽设置（底部弹层） =================
+
+    private void showBlockSettings() {
+        if (blockSheet != null && blockSheet.isShowing()) return;
+        blockSheet = new Dialog(this);
+        blockSheet.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        blockSheet.setCanceledOnTouchOutside(true);
+        blockSheetBox = new LinearLayout(this);
+        blockSheetBox.setOrientation(LinearLayout.VERTICAL);
+        blockSheetBox.setBackgroundResource(R.drawable.sheet_bg);
+        blockSheetBox.setPadding(dp(18), dp(10), dp(18), dp(18));
+        buildBlockSettingsContent(blockSheetBox);
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.addView(blockSheetBox, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        blockSheet.setContentView(scroll);
+        Window win = blockSheet.getWindow();
+        if (win != null) {
+            win.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            win.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            WindowManager.LayoutParams lp = win.getAttributes();
+            lp.gravity = Gravity.BOTTOM;
+            lp.dimAmount = 0.35f;
+            win.setAttributes(lp);
+            win.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+            win.setWindowAnimations(R.style.SheetAnimation);
+        }
+        blockSheet.setOnShowListener(d -> resizeBlockSheet());
+        blockSheet.setOnDismissListener(d -> {
+            blockSheet = null;
+            blockSheetBox = null;
+            sheetKwAny = null;
+            sheetKwTitle = null;
+            draftKwAny = null;
+            draftKwTitle = null;
+        });
+        blockSheet.show();
+        resizeBlockSheet();
+    }
+
+    private void resizeBlockSheet() {
+        if (blockSheet == null || blockSheetBox == null) return;
+        Window win = blockSheet.getWindow();
+        if (win == null) return;
+        int width = getResources().getDisplayMetrics().widthPixels;
+        int maxHeight = (int) (getResources().getDisplayMetrics().heightPixels * 0.85f);
+        blockSheetBox.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        win.setLayout(width, Math.min(blockSheetBox.getMeasuredHeight(), maxHeight));
+    }
+
+    private void rebuildBlockSheet() {
+        if (blockSheetBox == null) return;
+        if (sheetKwAny != null) draftKwAny = sheetKwAny.getText().toString();
+        if (sheetKwTitle != null) draftKwTitle = sheetKwTitle.getText().toString();
+        blockSheetBox.removeAllViews();
+        buildBlockSettingsContent(blockSheetBox);
+        resizeBlockSheet();
+    }
+
+    private void buildBlockSettingsContent(LinearLayout box) {
+        // 顶部拖动指示条
+        View handle = new View(this);
+        handle.setBackgroundColor(getColor(R.color.line));
+        LinearLayout.LayoutParams handleLp = new LinearLayout.LayoutParams(dp(36), dp(4));
+        handleLp.gravity = Gravity.CENTER_HORIZONTAL;
+        handleLp.topMargin = dp(2);
+        handleLp.bottomMargin = dp(8);
+        box.addView(handle, handleLp);
+
+        LinearLayout titleRow = new LinearLayout(this);
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title = new TextView(this);
+        title.setText("屏蔽设置");
+        title.setTextSize(17f);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextColor(getColor(R.color.ink));
+        titleRow.addView(title, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView done = actionText("完成", getColor(R.color.accent), () -> {
+            if (blockSheet != null) blockSheet.dismiss();
+        });
+        titleRow.addView(done);
+        box.addView(titleRow);
+
+        // —— AI ——
+        sectionLabel(box, "AI");
+        LinearLayout aiCard = card();
+        aiCard.addView(switchRow("屏蔽 AI 内容", blockRules.isBlockAi(), (button, checked) -> {
+            blockRules.setBlockAi(checked);
+            applyBlockFilter();
+            rebuildChips();
+            if (blockedListDialog != null && blockedListDialog.isShowing()) rebuildBlockedList();
+        }));
+        box.addView(aiCard);
+
+        // —— 默认屏蔽 ——
+        sectionLabel(box, "默认屏蔽");
+        LinearLayout defaultCard = card();
+        defaultCard.addView(switchRow("屏蔽「单机 / 破解」", blockRules.isBlockDefaults(), (button, checked) -> {
+            blockRules.setBlockDefaults(checked);
+            applyBlockFilter();
+        }));
+        box.addView(defaultCard);
+
+        // —— 标签 ——
+        sectionLabel(box, "标签");
+        LinearLayout tagCard = card();
+        tagCard.addView(sectionHeading("已屏蔽标签（" + blockRules.tags().size() + "）",
+                actionText("添加", getColor(R.color.accent), this::addTagDialog)));
+        if (blockRules.tags().isEmpty()) {
+            tagCard.addView(hintText("暂无。长按视频卡上的标签也能屏蔽。"));
+        } else {
+            for (String tag : new ArrayList<>(blockRules.tags())) {
+                tagCard.addView(listRow(tag, "移除", () -> {
+                    blockRules.removeTag(tag);
+                    applyBlockFilter();
+                    rebuildBlockSheet();
+                }));
+            }
+        }
+        box.addView(tagCard);
+
+        // —— 作者 ——
+        sectionLabel(box, "作者");
+        LinearLayout authorCard = card();
+        authorCard.addView(sectionHeading("已屏蔽作者（" + blockRules.authors().size() + "）",
+                actionText("添加", getColor(R.color.accent), this::addAuthorDialog)));
+        if (blockRules.authors().isEmpty()) {
+            authorCard.addView(hintText("暂无。长按视频卡上的作者也能屏蔽，按 mid + 名字记录。"));
+        } else {
+            for (BlockRules.Author author : new ArrayList<>(blockRules.authors())) {
+                authorCard.addView(listRow(author.display(), "移除", () -> {
+                    blockRules.removeAuthor(author);
+                    applyBlockFilter();
+                    rebuildBlockSheet();
+                }));
+            }
+        }
+        box.addView(authorCard);
+
+        // —— 关键词 ——
+        sectionLabel(box, "关键词");
+        LinearLayout keywordCard = card();
+        keywordCard.addView(hintText("标题 + 标签命中即屏蔽（逗号分隔）"));
+        sheetKwAny = new EditText(this);
+        sheetKwAny.setSingleLine(false);
+        sheetKwAny.setHint("例如：AI绘画, 广告, 代购");
+        sheetKwAny.setText(draftKwAny != null ? draftKwAny : blockRules.keywordsAnyText());
+        keywordCard.addView(sheetKwAny);
+        TextView titleOnlyLabel = hintText("仅标题命中即屏蔽（逗号分隔）");
+        titleOnlyLabel.setPadding(0, dp(10), 0, 0);
+        keywordCard.addView(titleOnlyLabel);
+        sheetKwTitle = new EditText(this);
+        sheetKwTitle.setSingleLine(false);
+        sheetKwTitle.setHint("例如：录播, 低质");
+        sheetKwTitle.setText(draftKwTitle != null ? draftKwTitle : blockRules.keywordsTitleText());
+        keywordCard.addView(sheetKwTitle);
+        TextView saveKw = actionText("保存关键词", getColor(R.color.accent), () -> {
+            blockRules.saveKeywords(sheetKwAny == null ? "" : sheetKwAny.getText().toString(),
+                    sheetKwTitle == null ? "" : sheetKwTitle.getText().toString());
+            draftKwAny = null;
+            draftKwTitle = null;
+            applyBlockFilter();
+            Toast.makeText(this, "关键词已生效", Toast.LENGTH_SHORT).show();
+            rebuildBlockSheet();
+        });
+        saveKw.setPadding(0, dp(10), 0, dp(2));
+        keywordCard.addView(saveKw);
+        box.addView(keywordCard);
+
+        // —— 查看已屏蔽 / 清空 ——
+        sectionLabel(box, "更多");
+        LinearLayout moreCard = card();
+        moreCard.addView(listRow("查看已屏蔽（" + blockedDecisions.size() + " 条）",
+                "查看", this::showBlockedItems));
+        moreCard.addView(listRow("清空所有屏蔽规则", "清空", this::confirmClearBlocks));
+        box.addView(moreCard);
+
+        TextView footer = hintText("规则只过滤已加载的内容，增删立即生效，不需要重新请求。"
+                + "长按标签或作者可快速屏蔽，底部可撤销。");
+        footer.setPadding(0, dp(12), 0, 0);
+        box.addView(footer);
+    }
+
+    private void sectionLabel(LinearLayout parent, String text) {
+        TextView label = new TextView(this);
+        label.setText(text);
+        label.setTextSize(11f);
+        label.setTextColor(getColor(R.color.muted));
+        label.setPadding(dp(2), dp(14), dp(2), dp(6));
+        parent.addView(label);
+    }
+
+    private LinearLayout card() {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackgroundResource(R.drawable.card_bg);
+        card.setPadding(dp(12), dp(4), dp(12), dp(4));
+        return card;
+    }
+
+    private LinearLayout sectionHeading(String text, View action) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        TextView label = new TextView(this);
+        label.setText(text);
+        label.setTextSize(13f);
+        label.setTextColor(getColor(R.color.ink));
+        row.addView(label, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        if (action != null) row.addView(action);
+        row.setPadding(0, dp(8), 0, dp(4));
+        return row;
+    }
+
+    private View switchRow(String text, boolean checked, CompoundButton.OnCheckedChangeListener listener) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(8), 0, dp(8));
+        TextView label = new TextView(this);
+        label.setText(text);
+        label.setTextSize(13.5f);
+        label.setTextColor(getColor(R.color.ink));
+        row.addView(label, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Switch sw = new Switch(this);
+        sw.setChecked(checked);
+        sw.setOnCheckedChangeListener(listener);
+        row.addView(sw);
+        return row;
+    }
+
+    private View listRow(String text, String action, Runnable onClick) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(9), 0, dp(9));
+        TextView label = new TextView(this);
+        label.setText(text);
+        label.setTextSize(13f);
+        label.setTextColor(getColor(R.color.ink));
+        label.setMaxLines(2);
+        row.addView(label, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        row.addView(actionText(action, getColor(R.color.muted), onClick));
+        return row;
+    }
+
+    private TextView actionText(String text, int color, Runnable onClick) {
+        TextView view = new TextView(this);
+        view.setText(text);
+        view.setTextSize(12f);
+        view.setTextColor(color);
+        view.setPadding(dp(8), dp(6), dp(2), dp(6));
+        view.setOnClickListener(v -> onClick.run());
+        return view;
+    }
+
+    private TextView hintText(String text) {
+        TextView view = new TextView(this);
+        view.setText(text);
+        view.setTextSize(11f);
+        view.setTextColor(getColor(R.color.muted));
+        view.setPadding(0, dp(4), 0, dp(4));
+        return view;
+    }
+
+    private void addTagDialog() {
+        EditText input = new EditText(this);
+        input.setHint("输入要屏蔽的标签（精确匹配）");
+        input.setSingleLine(true);
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(16), dp(8), dp(16), dp(8));
-
-        String currentCustom = sp.getString("blockWords", "");
-        String currentTitle = sp.getString("blockTitleWords", "");
-        TextView summary = new TextView(this);
-        StringBuilder current = new StringBuilder("当前生效：AI 关键词（" + (blockAi ? "开" : "关") + "）");
-        if (!currentCustom.trim().isEmpty()) current.append(" · ").append(currentCustom.trim());
-        if (!currentTitle.trim().isEmpty()) current.append(" · 仅标题：").append(currentTitle.trim());
-        summary.setText(current.toString());
-        summary.setTextSize(12f);
-        summary.setTextColor(getColor(R.color.ink));
-        summary.setPadding(0, 0, 0, dp(10));
-        box.addView(summary);
-
-        TextView label1 = new TextView(this);
-        label1.setText("标题 + 标签命中即屏蔽（逗号分隔）");
-        label1.setTextSize(12f);
-        label1.setTextColor(getColor(R.color.muted));
-        box.addView(label1);
-
-        EditText any = new EditText(this);
-        any.setText(sp.getString("blockWords", ""));
-        any.setHint("例如：AI绘画, 广告, 代购");
-        any.setSingleLine(false);
-        box.addView(any);
-
-        TextView label2 = new TextView(this);
-        label2.setText("仅标题命中即屏蔽（逗号分隔）");
-        label2.setTextSize(12f);
-        label2.setTextColor(getColor(R.color.muted));
-        label2.setPadding(0, dp(12), 0, 0);
-        box.addView(label2);
-
-        EditText titleOnly = new EditText(this);
-        titleOnly.setText(sp.getString("blockTitleWords", ""));
-        titleOnly.setHint("例如：录播, 低质");
-        box.addView(titleOnly);
-
+        box.setPadding(dp(20), dp(4), dp(20), dp(4));
+        box.addView(input);
         new AlertDialog.Builder(this)
-                .setTitle("屏蔽关键词")
+                .setTitle("添加屏蔽标签")
                 .setView(box)
-                .setPositiveButton("保存", (d, w) -> {
-                    sp.edit()
-                            .putString("blockWords", any.getText().toString())
-                            .putString("blockTitleWords", titleOnly.getText().toString())
-                            .apply();
-                    customBlockedTotal = 0;
-                    aiBlockedTotal = 0;
-                    loadBili(false);
-                    Toast.makeText(this, "屏蔽规则已生效", Toast.LENGTH_SHORT).show();
+                .setPositiveButton("添加", (d, w) -> {
+                    String tag = input.getText().toString().trim();
+                    if (tag.isEmpty()) return;
+                    blockRules.addTag(tag);
+                    applyBlockFilter();
+                    rebuildBlockSheet();
+                    if (blockedListDialog != null && blockedListDialog.isShowing()) rebuildBlockedList();
                 })
                 .setNegativeButton("取消", null)
                 .show();
     }
+
+    private void addAuthorDialog() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(4), dp(20), dp(4));
+        EditText name = new EditText(this);
+        name.setHint("作者名字（必填）");
+        name.setSingleLine(true);
+        box.addView(name);
+        EditText mid = new EditText(this);
+        mid.setHint("mid（可选，填了按 mid 精确匹配）");
+        mid.setSingleLine(true);
+        box.addView(mid);
+        new AlertDialog.Builder(this)
+                .setTitle("添加屏蔽作者")
+                .setView(box)
+                .setPositiveButton("添加", (d, w) -> {
+                    String n = name.getText().toString().trim();
+                    String m = mid.getText().toString().trim();
+                    if (n.isEmpty() && m.isEmpty()) return;
+                    blockRules.addAuthor(m, n);
+                    applyBlockFilter();
+                    rebuildBlockSheet();
+                    if (blockedListDialog != null && blockedListDialog.isShowing()) rebuildBlockedList();
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void confirmClearBlocks() {
+        new AlertDialog.Builder(this)
+                .setTitle("清空所有屏蔽规则？")
+                .setMessage("将清空标签、作者、关键词和临时白名单，并把 AI / 默认屏蔽恢复为开启。")
+                .setPositiveButton("清空", (d, w) -> {
+                    blockRules.clearAll();
+                    applyBlockFilter();
+                    rebuildChips();
+                    rebuildBlockSheet();
+                    if (blockedListDialog != null && blockedListDialog.isShowing()) rebuildBlockedList();
+                    Toast.makeText(this, "已清空屏蔽规则", Toast.LENGTH_SHORT).show();
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void confirmBlockTag(String tag) {
+        new AlertDialog.Builder(this)
+                .setTitle("屏蔽标签")
+                .setMessage("屏蔽标签「" + tag + "」？")
+                .setPositiveButton("屏蔽", (d, w) -> {
+                    blockRules.addTag(tag);
+                    applyBlockFilter();
+                    if (blockSheet != null && blockSheet.isShowing()) rebuildBlockSheet();
+                    showUndoSnackbar("已屏蔽标签「" + tag + "」", () -> {
+                        blockRules.removeTag(tag);
+                        applyBlockFilter();
+                        if (blockSheet != null && blockSheet.isShowing()) rebuildBlockSheet();
+                    });
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void confirmBlockAuthor(Video v) {
+        final String name = v.author == null ? "" : v.author.trim();
+        final String mid = v.mid == null ? "" : v.mid.trim();
+        if (name.isEmpty() && mid.isEmpty()) return;
+        final String label = name.isEmpty() ? "mid " + mid : name;
+        new AlertDialog.Builder(this)
+                .setTitle("屏蔽作者")
+                .setMessage("屏蔽作者「" + label + "」？")
+                .setPositiveButton("屏蔽", (d, w) -> {
+                    blockRules.addAuthor(mid, name);
+                    applyBlockFilter();
+                    if (blockSheet != null && blockSheet.isShowing()) rebuildBlockSheet();
+                    showUndoSnackbar("已屏蔽作者「" + label + "」", () -> {
+                        blockRules.removeAuthor(new BlockRules.Author(mid, name));
+                        applyBlockFilter();
+                        if (blockSheet != null && blockSheet.isShowing()) rebuildBlockSheet();
+                    });
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    // ================= 底部撤销提示 =================
+
+    private void showUndoSnackbar(String message, Runnable undo) {
+        hideUndoSnackbar();
+        if (content == null) return;
+        final TextView bar = new TextView(this);
+        bar.setText(message + "    点此撤销");
+        bar.setTextSize(12.5f);
+        bar.setTextColor(0xFFFFFFFF);
+        bar.setPadding(dp(16), dp(12), dp(16), dp(12));
+        bar.setBackgroundResource(R.drawable.snackbar_bg);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.gravity = Gravity.BOTTOM;
+        lp.setMargins(dp(12), 0, dp(12), dp(12));
+        snackbar = bar;
+        content.addView(bar, lp);
+        bar.setOnClickListener(v -> {
+            if (snackbar != bar) return;
+            hideUndoSnackbar();
+            undo.run();
+            Toast.makeText(this, "已撤销", Toast.LENGTH_SHORT).show();
+        });
+        bar.postDelayed(() -> {
+            if (snackbar == bar) hideUndoSnackbar();
+        }, 5000L);
+    }
+
+    private void hideUndoSnackbar() {
+        if (snackbar == null) return;
+        ViewGroup parent = (ViewGroup) snackbar.getParent();
+        if (parent != null) parent.removeView(snackbar);
+        snackbar = null;
+    }
+
+    // ================= 查看已屏蔽 =================
+
+    private void showBlockedItems() {
+        if (blockedListDialog != null && blockedListDialog.isShowing()) {
+            rebuildBlockedList();
+            return;
+        }
+        blockedListDialog = new Dialog(this);
+        blockedListDialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        blockedListDialog.setCanceledOnTouchOutside(true);
+        blockedListBox = new LinearLayout(this);
+        blockedListBox.setOrientation(LinearLayout.VERTICAL);
+        blockedListBox.setBackgroundResource(R.drawable.sheet_bg);
+        blockedListBox.setPadding(dp(18), dp(10), dp(18), dp(18));
+        buildBlockedListContent(blockedListBox);
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(blockedListBox, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        blockedListDialog.setContentView(scroll);
+        Window win = blockedListDialog.getWindow();
+        if (win != null) {
+            win.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            win.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            WindowManager.LayoutParams lp = win.getAttributes();
+            lp.gravity = Gravity.BOTTOM;
+            lp.dimAmount = 0.35f;
+            win.setAttributes(lp);
+            win.setWindowAnimations(R.style.SheetAnimation);
+        }
+        blockedListDialog.setOnDismissListener(d -> {
+            blockedListDialog = null;
+            blockedListBox = null;
+        });
+        blockedListDialog.show();
+        resizeBlockedList();
+    }
+
+    private void resizeBlockedList() {
+        if (blockedListDialog == null || blockedListBox == null) return;
+        Window win = blockedListDialog.getWindow();
+        if (win == null) return;
+        int width = getResources().getDisplayMetrics().widthPixels;
+        int maxHeight = (int) (getResources().getDisplayMetrics().heightPixels * 0.85f);
+        blockedListBox.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        win.setLayout(width, Math.min(blockedListBox.getMeasuredHeight(), maxHeight));
+    }
+
+    private void rebuildBlockedList() {
+        if (blockedListBox == null) return;
+        blockedListBox.removeAllViews();
+        buildBlockedListContent(blockedListBox);
+        resizeBlockedList();
+    }
+
+    private void buildBlockedListContent(LinearLayout box) {
+        LinearLayout titleRow = new LinearLayout(this);
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title = new TextView(this);
+        title.setText("查看已屏蔽");
+        title.setTextSize(17f);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextColor(getColor(R.color.ink));
+        titleRow.addView(title, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        titleRow.addView(actionText("关闭", getColor(R.color.muted), () -> {
+            if (blockedListDialog != null) blockedListDialog.dismiss();
+        }));
+        box.addView(titleRow);
+
+        TextView summary = hintText("当前屏蔽 " + blockedDecisions.size() + " 条 · 临时白名单 "
+                + blockRules.whitelistSize() + " 条");
+        summary.setPadding(0, dp(2), 0, dp(8));
+        box.addView(summary);
+
+        if (blockRules.whitelistSize() > 0) {
+            TextView clear = actionText("清除临时白名单（" + blockRules.whitelistSize() + "）",
+                    getColor(R.color.accent), () -> {
+                        blockRules.clearWhitelist();
+                        applyBlockFilter();
+                        rebuildBlockedList();
+                        rebuildBlockSheet();
+                    });
+            box.addView(clear);
+        }
+
+        if (blockedDecisions.isEmpty()) {
+            TextView empty = hintText("当前没有条目被规则过滤。");
+            empty.setPadding(0, dp(16), 0, dp(8));
+            box.addView(empty);
+            return;
+        }
+
+        for (BlockRules.Decision d : new ArrayList<>(blockedDecisions)) {
+            LinearLayout item = card();
+            item.setPadding(dp(12), dp(10), dp(12), dp(10));
+            LinearLayout.LayoutParams itemLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            itemLp.topMargin = dp(8);
+            item.setLayoutParams(itemLp);
+
+            TextView itemTitle = new TextView(this);
+            itemTitle.setText(d.video == null ? "" : d.video.title);
+            itemTitle.setTextSize(12.5f);
+            itemTitle.setTextColor(getColor(R.color.ink));
+            itemTitle.setMaxLines(2);
+            itemTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            item.addView(itemTitle);
+
+            TextView reason = new TextView(this);
+            String author = d.video == null || d.video.author == null || d.video.author.isEmpty()
+                    ? "" : "作者 " + d.video.author + " · ";
+            reason.setText(author + "原因：" + d.reason());
+            reason.setTextSize(11f);
+            reason.setTextColor(getColor(R.color.accent));
+            reason.setPadding(0, dp(4), 0, dp(2));
+            item.addView(reason);
+
+            LinearLayout actions = new LinearLayout(this);
+            actions.setOrientation(LinearLayout.HORIZONTAL);
+            actions.setGravity(Gravity.END);
+            actions.addView(actionText("恢复这条", getColor(R.color.accent), () -> {
+                if (d.video == null) return;
+                blockRules.addWhitelist(d.video.id);
+                applyBlockFilter();
+                rebuildBlockedList();
+                rebuildBlockSheet();
+                Toast.makeText(this, "已恢复，可在弹层顶部清除临时白名单",
+                        Toast.LENGTH_SHORT).show();
+            }));
+            actions.addView(actionText("取消该规则", getColor(R.color.muted), () -> {
+                blockRules.removeRuleFor(d);
+                applyBlockFilter();
+                rebuildChips();
+                rebuildBlockedList();
+                rebuildBlockSheet();
+            }));
+            item.addView(actions);
+            box.addView(item);
+        }
+
+        TextView footer = hintText("「恢复这条」会加入临时白名单，重启后仍保留；"
+                + "「取消该规则」会让同类条目一起恢复。");
+        footer.setPadding(0, dp(12), 0, 0);
+        box.addView(footer);
+    }
+
 
         private void addMineRow(LinearLayout parent, String label, Runnable onClick) {
         TextView row = new TextView(this);
@@ -1474,11 +2040,6 @@ public class MainActivity extends ComponentActivity {
         }
     }
 
-    private static String[] splitWords(String value) {
-        if (value == null || value.trim().isEmpty()) return new String[0];
-        return value.split("[,\\s，、;；]+");
-    }
-
     static boolean isRelevantVideo(Video v) {
         if (v == null) return false;
         String text = ((v.title == null ? "" : v.title) + " "
@@ -1501,43 +2062,8 @@ public class MainActivity extends ComponentActivity {
         }
         return false;
     }
-    private boolean isBlockedVideo(Video v, String[] anyWords, String[] titleWords) {
-        if (v == null) return true;
-        if (containsAny(v.title, titleWords)) return true;
-        String titleTags = (v.title == null ? "" : v.title) + " " + (v.tags == null ? "" : v.tags);
-        String full = titleTags + " " + (v.author == null ? "" : v.author)
-                + " " + (v.typename == null ? "" : v.typename);
-        if (containsAny(full, anyWords)) return true;
-        if (blockAi && (isAiLike(full) || hasAiWord(titleTags))) return true;
-        return false;
-    }
 
-    private boolean hasAiWord(String text) {
-        String s = text == null ? "" : text.toLowerCase(java.util.Locale.ROOT);
-        return java.util.regex.Pattern.compile("(^|[^a-z])ai([^a-z]|$)").matcher(s).find();
-    }
-
-    private boolean isAiLike(String text) {
-        String s = text == null ? "" : text.toLowerCase(java.util.Locale.ROOT);
-        if (s.contains("ai绘画") || s.contains("ai画") || s.contains("ai翻唱")
-                || s.contains("ai生成") || s.contains("ai视频") || s.contains("ai作画")
-                || s.contains("ai配音") || s.contains("ai cover") || s.contains("suno")) {
-            return true;
-        }
-        return false;
-    }
-
-    private static boolean containsAny(String haystack, String[] words) {
-        if (haystack == null || words == null || words.length == 0) return false;
-        String hay = haystack.toLowerCase(Locale.ROOT);
-        for (String word : words) {
-            String w = word == null ? "" : word.trim().toLowerCase(Locale.ROOT);
-            if (!w.isEmpty() && hay.contains(w)) return true;
-        }
-        return false;
-    }
-
-        private int dp(int value) {
+    private int dp(int value) {
         return Math.round(value * getResources().getDisplayMetrics().density);
     }
 
@@ -1545,6 +2071,8 @@ public class MainActivity extends ComponentActivity {
 
     static class Video {
         String id, title, cover, author, publishedAt, category, duration, url, tags, typename;
+        /** UP 主 mid：作者屏蔽按 mid + 名字存，名字改了也能命中 */
+        String mid;
         int play;
 
         String metaKey() {
@@ -1564,6 +2092,9 @@ public class MainActivity extends ComponentActivity {
                 o.put("category", category);
                 o.put("duration", duration);
                 o.put("url", url);
+                o.put("tags", tags);
+                o.put("typename", typename);
+                o.put("mid", mid);
                 o.put("play", play);
             } catch (Exception ignored) { }
             return o;
@@ -1579,6 +2110,9 @@ public class MainActivity extends ComponentActivity {
             v.category = o.optString("category");
             v.duration = o.optString("duration");
             v.url = o.optString("url");
+            v.tags = o.optString("tags");
+            v.typename = o.optString("typename");
+            v.mid = o.optString("mid");
             v.play = o.optInt("play");
             return v;
         }
@@ -1837,6 +2371,7 @@ public class MainActivity extends ComponentActivity {
                 v.id = "bili:" + (bvid.isEmpty() ? String.valueOf(raw.optLong("aid")) : bvid);
                 v.title = strip(raw.optString("title"));
                 v.author = raw.optString("author");
+                v.mid = raw.optString("mid");
                 v.publishedAt = pub > 0 ? iso(pub) : "";
                 v.url = bvid.isEmpty() ? raw.optString("arcurl")
                         : "https://www.bilibili.com/video/" + bvid;
@@ -1854,10 +2389,8 @@ public class MainActivity extends ComponentActivity {
                 boolean fanTag = hayLower.contains("同人") || hayLower.contains("手书")
                         || hayLower.contains("mmd") || hayLower.contains("二创") || hayLower.contains("绘画");
                 if (!containsTerm(haystack) && !(fanQuery && fanTag)) continue;
-                if (blockAi && looksAi(haystack)) {
-                    tr.aiDropped++;
-                    continue;
-                }
+                // AI 内容不在抓取阶段丢弃：保留完整列表，由客户端 BlockRules 统一过滤，
+                // 这样「查看已屏蔽」才拿得到 AI 命中的条目和原因。
                 tr.items.add(v);
             }
             return tr;
@@ -1920,13 +2453,6 @@ public class MainActivity extends ComponentActivity {
             String hay = norm(text);
             if (hay.contains("永远的7日之都") || hay.contains("永远的七日之都")) return true;
             return hay.contains("七都") || hay.contains("永七");
-        }
-
-        private static boolean looksAi(String text) {
-            String n = norm(text);
-            return n.contains("ai绘画") || n.contains("ai生成") || n.contains("ai视频")
-                    || n.contains("ai翻唱") || n.contains("aigc") || n.contains("人工智能")
-                    || n.matches(".*(^|[^a-z])ai([^a-z]|$).*");
         }
 
         private static String classify(String title, String tags, String typename) {

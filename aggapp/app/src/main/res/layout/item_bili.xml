@@ -52,14 +52,32 @@
             android:ellipsize="end" />
 
         <TextView
+            android:id="@+id/author"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:textSize="11.5sp"
+            android:textColor="@color/ink"
+            android:maxLines="1"
+            android:ellipsize="end"
+            android:visibility="gone" />
+
+        <TextView
             android:id="@+id/meta"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="5dp"
+            android:layout_marginTop="3dp"
             android:textSize="11sp"
             android:textColor="@color/muted"
             android:maxLines="1"
             android:ellipsize="end" />
+
+        <com.f7goods.agg.TagFlowLayout
+            android:id="@+id/tagFlow"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="5dp"
+            android:visibility="gone" />
 
         <LinearLayout
             android:layout_width="match_parent"
