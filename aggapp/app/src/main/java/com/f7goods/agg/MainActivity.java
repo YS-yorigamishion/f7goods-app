@@ -125,25 +125,29 @@ public class MainActivity extends ComponentActivity {
     private boolean newestFirst = true;
     private boolean biliHasMore = false;
 
-    // ===== 「加载更多」单一状态机（item 23 / 2.12.0 412 连点收敛）=====
-    private enum LoadState {IDLE, LOADING, RETRYABLE, COOLDOWN, END, ERROR}
+    // ===== 「加载更多」单一状态机（item 23；2.12.1 item 36 弱化 412 熔断）=====
+    private enum LoadState {IDLE, LOADING, RETRYABLE, BACKOFF, END, ERROR}
 
     private static final String LOAD_TAG = "F7Load";
     /** 单轮总时长硬上限：到点中断在飞请求，落回 Retryable */
     private static final int LOAD_HARD_TIMEOUT_MS = 22000;
     /** 用户连点合并窗口 */
     private static final long LOAD_CLICK_DEBOUNCE_MS = 300L;
-    private static final long COOLDOWN_DEFAULT_MS = 60000L;
-    private static final long COOLDOWN_MAX_MS = 120000L;
-    private static final long COOLDOWN_ESCALATE_WINDOW_MS = 10L * 60L * 1000L;
+    /**
+     * 412 只对「加载更多」做 3–10s 短退避（带随机抖动）；「刷新」永远可用。
+     * 不再有 60–120s 全局冷却，也不再有「10 分钟内再次 412 翻倍」。
+     */
+    private static final long BACKOFF_MIN_MS = 3000L;
+    private static final long BACKOFF_MAX_MS = 10000L;
+    /** 一次 412 退避结束后最多自动探测 1 次；仍 412 就转手动重试，避免放大请求量 */
+    private static final int MAX_AUTO_PROBES = 1;
 
     private LoadState loadState = LoadState.IDLE;
     private final Handler loadHandler = new Handler(Looper.getMainLooper());
     private Runnable loadTimeoutTask;
-    private Runnable cooldownTickTask;
-    private long cooldownUntil = 0L;
-    private long last412At = 0L;
-    private long cooldownMs = COOLDOWN_DEFAULT_MS;
+    private Runnable backoffTask;
+    private int autoProbeCount = 0;
+    private final java.util.Random backoffRandom = new java.util.Random();
     private long lastLoadStartAt = 0L;
     private long lastLoadClickAt = 0L;
     private LoadToken loadToken;
@@ -151,6 +155,13 @@ public class MainActivity extends ComponentActivity {
     private String lastLoadErrorUrl = "";
     private LinearLayout biliErrorBox;
     private View biliErrorView;
+    /** 412 的一行提示：可关闭 / 可重试 / 详情折叠（不再用大错误框和常驻倒计时） */
+    private LinearLayout bili412Box;
+    private TextView bili412Text;
+    private TextView bili412Detail;
+    private TextView bili412DetailToggle;
+    private Runnable bili412Retry;
+    private boolean bili412DetailShown = false;
     private String lastLoadMoreText = "";
     private boolean pendingBiliRefresh = false;
     private boolean autoPaused = false;
@@ -226,9 +237,13 @@ public class MainActivity extends ComponentActivity {
     }
 
     private void showTab(int index) {
-        // 切走视频页时取消在飞请求，避免迟到结果和后台重试继续占网络
-        if (index != 2 && loadState == LoadState.LOADING) {
-            cancelLoad("switch_tab");
+        // 切走视频页时取消在飞请求 / 退避探测，避免迟到结果和后台重试继续占网络
+        if (index != 2) {
+            if (loadState == LoadState.LOADING) {
+                cancelLoad("switch_tab");
+            } else if (loadState == LoadState.BACKOFF) {
+                stopBackoff();
+            }
         }
         getPrefs().edit().putInt("last_tab", index).apply();
         closeOverlay();
@@ -466,6 +481,61 @@ public class MainActivity extends ComponentActivity {
         biliStatus.setText("加载中…");
         root.addView(biliStatus);
 
+        // 412 一行提示：可关闭 / 重试 / 详情折叠；不使用大错误框，也不锁其它入口
+        bili412Box = new LinearLayout(this);
+        bili412Box.setOrientation(LinearLayout.VERTICAL);
+        bili412Box.setPadding(dp(12), 0, dp(12), dp(8));
+        bili412Box.setVisibility(View.GONE);
+
+        LinearLayout noticeRow = new LinearLayout(this);
+        noticeRow.setOrientation(LinearLayout.HORIZONTAL);
+        noticeRow.setGravity(Gravity.CENTER_VERTICAL);
+        noticeRow.setBackgroundResource(R.drawable.chip_bg);
+        noticeRow.setPadding(dp(12), dp(8), dp(6), dp(8));
+
+        bili412Text = new TextView(this);
+        bili412Text.setTextSize(12f);
+        bili412Text.setTextColor(getColor(R.color.ink));
+        noticeRow.addView(bili412Text, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView retry412 = new TextView(this);
+        retry412.setText("重试");
+        retry412.setTextSize(12f);
+        retry412.setTextColor(getColor(R.color.accent));
+        retry412.setPadding(dp(10), dp(6), dp(10), dp(6));
+        retry412.setOnClickListener(v -> {
+            Runnable r = bili412Retry;
+            if (r != null) r.run();
+        });
+        noticeRow.addView(retry412);
+
+        bili412DetailToggle = new TextView(this);
+        bili412DetailToggle.setText("详情");
+        bili412DetailToggle.setTextSize(12f);
+        bili412DetailToggle.setTextColor(getColor(R.color.muted));
+        bili412DetailToggle.setPadding(dp(10), dp(6), dp(10), dp(6));
+        bili412DetailToggle.setOnClickListener(v -> toggleBili412Detail());
+        noticeRow.addView(bili412DetailToggle);
+
+        TextView close412 = new TextView(this);
+        close412.setText("×");
+        close412.setTextSize(14f);
+        close412.setTextColor(getColor(R.color.muted));
+        close412.setPadding(dp(8), dp(4), dp(8), dp(4));
+        close412.setOnClickListener(v -> hideBili412Notice());
+        noticeRow.addView(close412);
+
+        bili412Box.addView(noticeRow);
+
+        bili412Detail = new TextView(this);
+        bili412Detail.setTextSize(10f);
+        bili412Detail.setTextColor(getColor(R.color.muted));
+        bili412Detail.setPadding(dp(4), dp(4), dp(4), 0);
+        bili412Detail.setVisibility(View.GONE);
+        bili412Box.addView(bili412Detail);
+        root.addView(bili412Box);
+
         // 统一错误视图：一句话 + 原因 + 重试 + 可折叠诊断信息
         biliErrorBox = new LinearLayout(this);
         biliErrorBox.setOrientation(LinearLayout.VERTICAL);
@@ -514,7 +584,7 @@ public class MainActivity extends ComponentActivity {
             public void onScrolled(RecyclerView view, int dx, int dy) {
                 if (dy <= 0) return;
                 if (isBiliLoading() || !biliHasMore) return;
-                if (loadState == LoadState.COOLDOWN || loadState == LoadState.END) return;
+                if (loadState == LoadState.BACKOFF || loadState == LoadState.END) return;
                 if (emptyRounds >= 5) return;
                 if (System.currentTimeMillis() - lastLoadAt < 1200L) return;
                 int last = layoutManager.findLastVisibleItemPosition();
@@ -547,9 +617,15 @@ public class MainActivity extends ComponentActivity {
         if (loadState == LoadState.LOADING) {
             text = "加载中…";
             color = getColor(R.color.muted);
-        } else if (loadState == LoadState.COOLDOWN) {
-            text = cooldownText();
+        } else if (loadState == LoadState.BACKOFF) {
+            text = backoffText();
             color = getColor(R.color.muted);
+        } else if (loadState == LoadState.END && videos.isEmpty()) {
+            text = "没有更多了";
+            color = getColor(R.color.muted);
+        } else if (videos.isEmpty()) {
+            text = "点「刷新」或「重试」继续";
+            color = getColor(R.color.accent);
         } else if (loadState == LoadState.END || !biliHasMore) {
             text = "没有更多了";
             color = getColor(R.color.muted);
@@ -569,12 +645,12 @@ public class MainActivity extends ComponentActivity {
         return loadState == LoadState.LOADING;
     }
 
-    private String cooldownText() {
-        long left = Math.max(1L, (cooldownUntil - SystemClock.elapsedRealtime() + 999L) / 1000L);
-        return "B 站风控 412，" + left + " 秒后可重试";
+    /** 412 退避中的固定文案：不做秒级倒计时（避免“常驻倒计时”）。 */
+    private String backoffText() {
+        return "B 站风控 412，稍后自动重试";
     }
 
-    /** 底部「加载更多」点击：同步占位 + 300ms 连点合并 + 冷却期不发请求。 */
+    /** 底部「加载更多」点击：同步占位 + 300ms 连点合并 + 退避期不发请求。 */
     private void onLoadMoreClicked() {
         long now = SystemClock.elapsedRealtime();
         if (now - lastLoadClickAt < LOAD_CLICK_DEBOUNCE_MS) {
@@ -583,8 +659,15 @@ public class MainActivity extends ComponentActivity {
         }
         lastLoadClickAt = now;
         if (isBiliLoading()) return;
-        if (loadState == LoadState.COOLDOWN) {
+        if (loadState == LoadState.BACKOFF) {
+            // 退避中不连点；退避结束会自动探测一次，也可点 412 提示里的「重试」
             updateLoadMoreView();
+            return;
+        }
+        if (videos.isEmpty()) {
+            // 列表为空时「加载更多」没有意义，退化为重新拉首屏
+            emptyRounds = 0;
+            loadBili(false);
             return;
         }
         if (!biliHasMore || loadState == LoadState.END) return;
@@ -672,25 +755,20 @@ public class MainActivity extends ComponentActivity {
             pendingBiliRefresh = true;
             return;
         }
-        // 412 冷却期内所有入口（加载更多 / 刷新 / 切分类 / 登录态刷新）都不再发请求，
-        // 冷却结束由倒计时自动复位，不依赖用户点刷新。
-        if (loadState == LoadState.COOLDOWN) {
-            updateLoadMoreView();
-            updateBiliStatus(null);
-            return;
-        }
-        if (loadState == LoadState.LOADING) {
-            if (!more) {
-                cancelLoad("refresh");
-            } else {
-                return;
-            }
-        }
-        if (more) {
-            if (loadState == LoadState.COOLDOWN) {
+        // 「刷新」永远可用（含切分类 / 登录态变化）：先撤掉上一轮 412 退避，避免退避把刷新也拦住。
+        // 只有「加载更多」在 412 短退避内不发请求；退避结束会自动探测一次。
+        final boolean doMore = more && !videos.isEmpty();
+        if (!doMore) {
+            if (loadState == LoadState.LOADING) cancelLoad("refresh");
+            stopBackoff();
+            hideBili412Notice();
+        } else {
+            if (loadState == LoadState.BACKOFF) {
                 updateLoadMoreView();
+                updateBiliStatus(null);
                 return;
             }
+            if (loadState == LoadState.LOADING) return;
             if (loadState == LoadState.END || !biliHasMore) return;
             if (emptyRounds >= 5) return;
         }
@@ -698,16 +776,17 @@ public class MainActivity extends ComponentActivity {
         final LoadToken token = new LoadToken(seq);
         loadToken = token;
         loadState = LoadState.LOADING;
-        lastLoadWasMore = more;
+        lastLoadWasMore = doMore;
         lastLoadStartAt = SystemClock.elapsedRealtime();
         hideBiliError();
+        hideBili412Notice();
         String loginCookie = BiliAuth.isLoggedIn(this) ? BiliAuth.cookie(this) : null;
         DirectBili.setLoginCookie(loginCookie);
         BiliSearch.setLoginCookie(loginCookie);
         final String base = sp.getString("bff", "").trim();
         final List<Video> backup = new ArrayList<>(videos);
         final int page;
-        if (more) {
+        if (doMore) {
             page = biliPage + 1;
         } else {
             page = 1;
@@ -725,33 +804,42 @@ public class MainActivity extends ComponentActivity {
                 ? "https://api.bilibili.com" : base;
         updateLoadMoreView();
         scheduleLoadTimeout(seq, token);
-        logLoad(seq, more, 0L, "start");
+        logLoad(seq, doMore, 0L, "start");
         new Thread(() -> {
             final long startedAt = SystemClock.elapsedRealtime();
             String mode;
             try {
                 Result r;
                 if (base.isEmpty() || "direct".equalsIgnoreCase(base)) {
-                    // 直连优先。分页游标由 DirectBili 自己按「时间窗口 + 页码」维护，
-                    // 失败时不再把空结果当成「到底」，也不切到 wbi 的另一套页码
-                    // （两套页码错位会把已显示的内容再拿一遍，表现成静默停住）。
+                    // 直连优先。分页游标由 DirectBili 自己按「时间窗口 + 页码」维护。
+                    // 2.12.1：wbi 兜底只给「首屏」，且 5 分钟内最多 1 次；后续页失败只给
+                    // warning、保留原游标继续重试（恢复 2.11 语义，避免 direct 抖动被放大成 wbi 请求）。
                     try {
                         // AI 内容不再在抓取阶段丢弃：保留完整列表，交给客户端规则统一过滤
                         r = DirectBili.fetch(category, false, page, newestFirst, token);
                         mode = "B 站抓取";
                         if (r.items.isEmpty() && r.error != null) {
                             token.check();
-                            // 首屏失败才换 wbi 签名接口兜底；后续页继续用同一套游标重试
-                            r = BiliSearch.fetch(category, false, page, token);
-                            mode = "抓取失败，已用 wbi";
+                            Result fb = tryWbiFallbackOnFirstPage(category, page, token);
+                            if (fb != null) {
+                                r = fb;
+                                mode = "抓取失败，已用 wbi";
+                            } else {
+                                r = warningResult(r.error, r.hasMore);
+                            }
                         }
                     } catch (LoadCancelledException | Bili412Exception e) {
                         throw e;
                     } catch (Exception directError) {
                         token.check();
-                        // 首屏失败才换 wbi 签名接口兜底；后续页继续用同一套游标重试
-                        r = BiliSearch.fetch(category, false, page, token);
-                        mode = "抓取失败，已用 wbi";
+                        Result fb = tryWbiFallbackOnFirstPage(category, page, token);
+                        if (fb != null) {
+                            r = fb;
+                            mode = "抓取失败，已用 wbi";
+                        } else {
+                            r = warningResult(directError, true);
+                            mode = "B 站抓取";
+                        }
                     }
                 } else {
                     try {
@@ -767,15 +855,26 @@ public class MainActivity extends ComponentActivity {
                             mode = "BFF 不可用，已直连 B 站";
                             if (r.items.isEmpty() && r.error != null) {
                                 token.check();
-                                r = BiliSearch.fetch(category, false, page, token);
-                                mode = "BFF 与抓取均失败，已用搜索接口";
+                                Result fb = tryWbiFallbackOnFirstPage(category, page, token);
+                                if (fb != null) {
+                                    r = fb;
+                                    mode = "BFF 与抓取均失败，已用搜索接口";
+                                } else {
+                                    r = warningResult(r.error, r.hasMore);
+                                }
                             }
                         } catch (LoadCancelledException | Bili412Exception e) {
                             throw e;
                         } catch (Exception directError) {
                             token.check();
-                            r = BiliSearch.fetch(category, false, page, token);
-                            mode = "BFF 与抓取均失败，已用搜索接口";
+                            Result fb = tryWbiFallbackOnFirstPage(category, page, token);
+                            if (fb != null) {
+                                r = fb;
+                                mode = "BFF 与抓取均失败，已用搜索接口";
+                            } else {
+                                r = warningResult(directError, true);
+                                mode = "BFF 不可用，已直连 B 站";
+                            }
                         }
                     }
                 }
@@ -785,18 +884,46 @@ public class MainActivity extends ComponentActivity {
                     throw result.error;
                 }
                 final String modeText = mode;
-                runOnUiThread(() -> applyLoadSuccess(seq, more, page, result, modeText,
+                runOnUiThread(() -> applyLoadSuccess(seq, doMore, page, result, modeText,
                         SystemClock.elapsedRealtime() - startedAt));
             } catch (Bili412Exception e) {
-                runOnUiThread(() -> onLoad412(seq, SystemClock.elapsedRealtime() - startedAt));
+                runOnUiThread(() -> onLoad412(seq, doMore, SystemClock.elapsedRealtime() - startedAt));
             } catch (LoadCancelledException ignored) {
                 // 超时 / 切 tab / 刷新 / 412 已经写好对应状态，这里不落 UI，避免迟到结果回写
             } catch (Exception e) {
                 final Exception error = e;
-                runOnUiThread(() -> applyLoadError(seq, more, error, backup,
+                runOnUiThread(() -> applyLoadError(seq, doMore, error, backup,
                         SystemClock.elapsedRealtime() - startedAt));
             }
         }, "bili-load").start();
+    }
+
+    /**
+     * 首屏（page == 1）direct 失败时才允许一次 wbi 签名接口兜底；5 分钟内最多 1 次
+     * （限流在 BiliSearch 内），page > 1 一律返回 null，交给 warning 路径。
+     * nav / cookie 没成功时也不抛给上层，保持 2.11 的「只给 warning」语义。
+     */
+    private Result tryWbiFallbackOnFirstPage(String category, int page, LoadToken token)
+            throws LoadCancelledException, Bili412Exception {
+        if (page != 1) return null;
+        if (!BiliSearch.tryAcquireWbiFallback()) return null;
+        try {
+            Result r = BiliSearch.fetch(category, false, page, token);
+            token.check();
+            return r;
+        } catch (LoadCancelledException | Bili412Exception e) {
+            throw e;
+        } catch (Exception wbiError) {
+            return null;
+        }
+    }
+
+    /** 非 412 失败只给 warning（不清空已显示内容），保留游标，交给 5 次上限的自动重试。 */
+    private static Result warningResult(Exception e, boolean hasMore) {
+        Result r = new Result();
+        r.warning = describeError(e);
+        r.hasMore = hasMore;
+        return r;
     }
 
     private void applyLoadSuccess(int seq, boolean more, int page, Result result,
@@ -804,6 +931,8 @@ public class MainActivity extends ComponentActivity {
         if (seq != loadSeq || isFinishing() || isDestroyed()) return;
         cancelLoadTimeout();
         loadToken = null;
+        hideBili412Notice();
+        autoProbeCount = 0;
         int added = 0;
         for (Video v : result.items) {
             if (videoIds.add(v.id)) {
@@ -863,6 +992,7 @@ public class MainActivity extends ComponentActivity {
         cancelLoadTimeout();
         loadToken = null;
         loadState = LoadState.RETRYABLE;
+        autoProbeCount = 0;
         HumanError error = HumanError.from(e, lastLoadErrorUrl);
         if (videos.isEmpty()) {
             List<Video> cached = VideoCache.load(MainActivity.this);
@@ -891,29 +1021,54 @@ public class MainActivity extends ComponentActivity {
         logLoad(seq, more, elapsed, "network");
     }
 
-    private void onLoad412(int seq, long elapsed) {
+    /**
+     * 412 处理（2.12.1）：
+     * - 刷新：不进冷却，立即恢复可操作，只给一行提示 + 「重试」；
+     * - 加载更多：3–10s 短退避（随机抖动），结束自动探测 1 次；仍 412 转手动重试；
+     * - 不修改 biliHasMore / biliPage，保留游标，成功后按正常逻辑推进。
+     */
+    private void onLoad412(int seq, boolean more, long elapsed) {
         if (seq != loadSeq || isFinishing() || isDestroyed()) return;
         cancelLoadTimeout();
         loadToken = null;
-        long now = SystemClock.elapsedRealtime();
-        if (last412At > 0 && now - last412At <= COOLDOWN_ESCALATE_WINDOW_MS) {
-            cooldownMs = Math.min(COOLDOWN_MAX_MS,
-                    Math.max(COOLDOWN_DEFAULT_MS, cooldownMs * 2L));
-        } else {
-            cooldownMs = COOLDOWN_DEFAULT_MS;
+        hideBiliError();
+        final boolean moreRound = more;
+        if (!moreRound) {
+            // 刷新永远可用：不锁入口，只提示并可立即重试
+            loadState = LoadState.RETRYABLE;
+            autoProbeCount = 0;
+            updateLoadMoreView();
+            updateBiliStatus(null);
+            showBili412Notice("B 站风控 412，点「重试」或「刷新」继续", () -> loadBili(false));
+            logLoad(seq, false, elapsed, "412_refresh");
+            return;
         }
-        last412At = now;
-        cooldownUntil = now + cooldownMs;
-        // 412 后默认还有内容可试：冷却结束按钮回到「加载更多」。
-        // 首屏刷新被 412 打断时把游标留在页 1，冷却后点「加载更多」重新拉首屏。
-        biliHasMore = true;
-        if (!lastLoadWasMore) biliPage = 0;
-        loadState = LoadState.COOLDOWN;
+        long backoff = BACKOFF_MIN_MS
+                + (long) (backoffRandom.nextDouble() * (BACKOFF_MAX_MS - BACKOFF_MIN_MS));
+        loadState = LoadState.BACKOFF;
         updateLoadMoreView();
         updateBiliStatus(null);
-        showBiliError(HumanError.risk412(HumanError.hostOf(lastLoadErrorUrl)), null);
-        startCooldownTick();
-        logLoad(seq, lastLoadWasMore, elapsed, "412");
+        if (autoProbeCount < MAX_AUTO_PROBES) {
+            autoProbeCount++;
+            showBili412Notice(backoffText(), () -> {
+                stopBackoff();
+                emptyRounds = 0;
+                loadBili(true);
+            });
+            scheduleBackoffProbe(seq, backoff);
+        } else {
+            // 自动探测过仍 412：不再自动打接口，等用户点「重试」，避免放大请求量
+            autoProbeCount = 0;
+            loadState = LoadState.RETRYABLE;
+            updateLoadMoreView();
+            updateBiliStatus(null);
+            showBili412Notice("B 站风控 412，仍在限制中，点「重试」继续", () -> {
+                stopBackoff();
+                emptyRounds = 0;
+                loadBili(true);
+            });
+        }
+        logLoad(seq, true, elapsed, "412_more_backoff=" + backoff + "ms");
     }
 
     /** 单飞取消：切 tab / 刷新 / 新轮次 / 退出时中断在飞请求，迟到结果按 epoch 丢弃。 */
@@ -925,7 +1080,7 @@ public class MainActivity extends ComponentActivity {
         final int epoch = loadSeq;
         loadSeq++;
         cancelLoadTimeout();
-        stopCooldownTick();
+        stopBackoff();
         loadState = LoadState.RETRYABLE;
         updateLoadMoreView();
         updateBiliStatus(null);
@@ -958,42 +1113,64 @@ public class MainActivity extends ComponentActivity {
         }
     }
 
-    private void startCooldownTick() {
-        stopCooldownTick();
-        cooldownTickTask = new Runnable() {
-            @Override
-            public void run() {
-                if (loadState != LoadState.COOLDOWN) {
-                    cooldownTickTask = null;
-                    return;
-                }
-                if (SystemClock.elapsedRealtime() >= cooldownUntil) {
-                    cooldownTickTask = null;
-                    loadState = biliHasMore ? LoadState.IDLE : LoadState.END;
-                    updateLoadMoreView();
-                    updateBiliStatus(null);
-                    hideBiliError();
-                    logLoad(loadSeq, lastLoadWasMore, 0L, "cooldown_end");
-                    return;
-                }
-                updateLoadMoreView();
-                updateBiliStatus(null);
-                loadHandler.postDelayed(this, 1000L);
-            }
+    /** 412 短退避结束后自动探测一次；只探测 MAX_AUTO_PROBES 次，避免放大请求量。 */
+    private void scheduleBackoffProbe(final int epoch, long delayMs) {
+        if (backoffTask != null) loadHandler.removeCallbacks(backoffTask);
+        backoffTask = () -> {
+            backoffTask = null;
+            if (epoch != loadSeq || loadState != LoadState.BACKOFF) return;
+            loadState = LoadState.RETRYABLE;
+            hideBili412Notice();
+            logLoad(epoch, true, 0L, "412_backoff_probe");
+            loadBili(true);
         };
-        loadHandler.post(cooldownTickTask);
+        loadHandler.postDelayed(backoffTask, delayMs);
     }
 
-    private void stopCooldownTick() {
-        if (cooldownTickTask != null) {
-            loadHandler.removeCallbacks(cooldownTickTask);
-            cooldownTickTask = null;
+    private void stopBackoff() {
+        if (backoffTask != null) {
+            loadHandler.removeCallbacks(backoffTask);
+            backoffTask = null;
+        }
+        if (loadState == LoadState.BACKOFF) loadState = LoadState.RETRYABLE;
+    }
+
+    /** 412 一行提示：消息 + 重试 + 详情折叠 + 关闭；不用大错误框，也不禁用其它入口。 */
+    private void showBili412Notice(String message, Runnable retry) {
+        if (bili412Box == null) return;
+        bili412Text.setText(message);
+        bili412Retry = retry;
+        if (bili412Detail != null) {
+            bili412Detail.setText(HumanError.risk412(
+                    HumanError.hostOf(lastLoadErrorUrl)).diagnostics(this));
+            bili412Detail.setVisibility(View.GONE);
+        }
+        bili412DetailShown = false;
+        if (bili412DetailToggle != null) bili412DetailToggle.setText("详情");
+        bili412Box.setVisibility(View.VISIBLE);
+    }
+
+    private void hideBili412Notice() {
+        if (bili412Box == null) return;
+        bili412Box.setVisibility(View.GONE);
+        bili412Retry = null;
+        bili412DetailShown = false;
+        if (bili412Detail != null) bili412Detail.setVisibility(View.GONE);
+        if (bili412DetailToggle != null) bili412DetailToggle.setText("详情");
+    }
+
+    private void toggleBili412Detail() {
+        if (bili412Detail == null) return;
+        bili412DetailShown = !bili412DetailShown;
+        bili412Detail.setVisibility(bili412DetailShown ? View.VISIBLE : View.GONE);
+        if (bili412DetailToggle != null) {
+            bili412DetailToggle.setText(bili412DetailShown ? "收起" : "详情");
         }
     }
 
     private void showBiliError(HumanError error, boolean more) {
         showBiliError(error, more ? () -> {
-            if (loadState == LoadState.COOLDOWN) return;
+            stopBackoff();
             emptyRounds = 0;
             loadBili(true);
         } : () -> loadBili(false));
@@ -1050,14 +1227,14 @@ public class MainActivity extends ComponentActivity {
     private void updateBiliStatus(String extra) {
         if (biliStatus == null) return;
         if (videos.isEmpty()) {
-            if (loadState == LoadState.COOLDOWN) {
-                biliStatus.setText(cooldownText());
+            if (loadState == LoadState.BACKOFF) {
+                biliStatus.setText(backoffText());
             } else if (loadState == LoadState.LOADING) {
                 biliStatus.setText("加载中…");
             } else if (loadState == LoadState.END) {
                 biliStatus.setText("没有更多了");
             } else if (loadState == LoadState.IDLE || loadState == LoadState.RETRYABLE) {
-                biliStatus.setText("点「加载更多」重试");
+                biliStatus.setText("点「刷新」或「重试」继续");
             }
             return;
         }
@@ -1067,8 +1244,8 @@ public class MainActivity extends ComponentActivity {
         sb.append(" · 屏蔽 ").append(blockedDecisions.size());
         if (loadState == LoadState.LOADING) {
             sb.append(" · 继续加载…");
-        } else if (loadState == LoadState.COOLDOWN) {
-            sb.append(" · ").append(cooldownText());
+        } else if (loadState == LoadState.BACKOFF) {
+            sb.append(" · ").append(backoffText());
         } else if (loadState == LoadState.END || !biliHasMore) {
             sb.append(" · 没有更多了");
         }
