@@ -87,6 +87,7 @@ public class BiliVideoDetailActivity extends ComponentActivity {
     private TextView favBtn;
     private TextView followBtn;
     private long ownerMid = 0;
+    private String ownerName = "";
     private long favFolderId = 0;
     private long likeCount = 0;
     private long coinCount = 0;
@@ -180,8 +181,9 @@ public class BiliVideoDetailActivity extends ComponentActivity {
             return;
         }
         audioManager = (android.media.AudioManager) getSystemService(AUDIO_SERVICE);
-        qn = PlaybackPrefs.quality(this, bvid, qn);
+        qn = PlaybackPrefs.qualityForPlayback(this, bvid, qn);
         speed = PlaybackPrefs.speed(this, bvid, speed);
+        danmakuOn = PlaybackPrefs.danmakuOn(this);
         loginLauncher = registerForActivityResult(
                 new ActivityResultContracts.StartActivityForResult(),
                 result -> refreshInputHint());
@@ -464,6 +466,14 @@ public class BiliVideoDetailActivity extends ComponentActivity {
         topBar.addView(barTitle, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
+        TextView shareBtn = new TextView(this);
+        shareBtn.setText("分享");
+        shareBtn.setTextSize(13f);
+        shareBtn.setTextColor(getColor(R.color.accent));
+        shareBtn.setPadding(dp(10), dp(8), dp(8), dp(8));
+        shareBtn.setOnClickListener(v -> shareLink());
+        topBar.addView(shareBtn);
+
         TextView moreBtn = new TextView(this);
         moreBtn.setText("⋯");
         moreBtn.setTextSize(20f);
@@ -471,7 +481,6 @@ public class BiliVideoDetailActivity extends ComponentActivity {
         moreBtn.setPadding(dp(14), 0, dp(14), dp(6));
         moreBtn.setOnClickListener(v -> showMoreMenu());
         topBar.addView(moreBtn);
-
         topBar.setPadding(0, statusBarHeight(), 0, 0);
         FrameLayout.LayoutParams barLp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, statusBarHeight() + dp(52));
@@ -571,15 +580,29 @@ public class BiliVideoDetailActivity extends ComponentActivity {
     // ================= 更多 =================
 
     private void showMoreMenu() {
-        String[] items = {"稍后再看", "保存封面", "分享链接", autoPlayNext ? "关闭自动连播" : "开启自动连播"};
+        final boolean hasAuthor = ShareUtil.isValidMid(String.valueOf(ownerMid));
+        String[] items = hasAuthor
+                ? new String[]{"稍后再看", "保存封面", "分享视频",
+                autoPlayNext ? "关闭自动连播" : "开启自动连播", "分享作者空间"}
+                : new String[]{"稍后再看", "保存封面", "分享视频",
+                autoPlayNext ? "关闭自动连播" : "开启自动连播"};
         new android.app.AlertDialog.Builder(this)
                 .setTitle("更多")
                 .setItems(items, (d, which) -> {
                     if (which == 0) addToWatchLater();
                     else if (which == 1) saveCover();
-                    else shareLink();
+                    else if (which == 2) shareLink();
+                    else if (which == 3) toggleAutoPlayNext();
+                    else if (which == 4) ShareUtil.shareAuthor(this,
+                            String.valueOf(ownerMid), metaView == null ? "" : ownerName);
                 })
                 .show();
+    }
+
+    private void toggleAutoPlayNext() {
+        autoPlayNext = !autoPlayNext;
+        Toast.makeText(this, autoPlayNext ? "已开启自动连播" : "已关闭自动连播",
+                Toast.LENGTH_SHORT).show();
     }
 
     private void addToWatchLater() {
@@ -625,13 +648,7 @@ public class BiliVideoDetailActivity extends ComponentActivity {
     }
 
     private void shareLink() {
-        String link = "https://www.bilibili.com/video/" + bvid;
-        Intent it = new Intent(Intent.ACTION_SEND);
-        it.setType("text/plain");
-        it.putExtra(Intent.EXTRA_SUBJECT, TextUtils.isEmpty(videoTitle) ? "B 站视频" : videoTitle);
-        it.putExtra(Intent.EXTRA_TEXT,
-                (TextUtils.isEmpty(videoTitle) ? "" : videoTitle + "\n") + link);
-        startActivity(Intent.createChooser(it, "分享到"));
+        ShareUtil.shareBiliVideo(this, bvid, videoTitle);
     }
     // ================= 互动 =================
 
@@ -1073,6 +1090,13 @@ public class BiliVideoDetailActivity extends ComponentActivity {
         return String.format(Locale.CHINA, "%d:%02d", m, s);
     }
 
+    private String qualityLabel(int qn) {
+        if (qn >= 80) return "1080P";
+        if (qn >= 64) return "720P";
+        if (qn >= 32) return "480P";
+        return "所选清晰度";
+    }
+
     private void showSpeedMenu() {
         final float[] speeds = {0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f};
         String[] labels = new String[speeds.length];
@@ -1444,7 +1468,7 @@ public class BiliVideoDetailActivity extends ComponentActivity {
                 final String title = data.optString("title");
                 final String desc = data.optString("desc");
                 final JSONObject owner = data.optJSONObject("owner");
-                final String ownerName = owner == null ? "" : owner.optString("name");
+                ownerName = owner == null ? "" : owner.optString("name");
                 final String ownerFace = owner == null ? "" : owner.optString("face");
                 ownerMid = owner == null ? 0 : owner.optLong("mid");
                 final JSONObject stat = data.optJSONObject("stat");
@@ -1490,8 +1514,15 @@ public class BiliVideoDetailActivity extends ComponentActivity {
                         qualityBtn.setText(label == null ? "画质" : label);
                     }
                     playStream(info, 0);
-                    long resume = PlaybackPrefs.position(this, bvid);
-                    if (resume > 5000 && player != null) {
+                    if (PlaybackPrefs.defaultQuality(this) > 0 && info.qn != qn) {
+                        String got = info.qualityMap.get(info.qn);
+                        Toast.makeText(this, "当前视频没有 " + qualityLabel(qn) + "，已用 "
+                                + (TextUtils.isEmpty(got) ? "可用最高画质" : got),
+                                Toast.LENGTH_SHORT).show();
+                    }
+                    boolean remember = PlaybackPrefs.rememberPosition(this);
+                    long resume = remember ? PlaybackPrefs.position(this, bvid) : 0;
+                    if (remember && resume > 5000 && player != null) {
                         player.seekTo(resume);
                         Toast.makeText(this,
                                 "已从 " + formatDuration(resume) + " 继续播放",
@@ -1783,6 +1814,7 @@ public class BiliVideoDetailActivity extends ComponentActivity {
             player = null;
         }
         bvid = newBvid;
+        qn = PlaybackPrefs.qualityForPlayback(this, bvid, qn);
         aid = 0;
         cid = "";
         nextCursor = 0;

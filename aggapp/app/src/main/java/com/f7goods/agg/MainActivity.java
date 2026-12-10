@@ -96,6 +96,7 @@ public class MainActivity extends ComponentActivity {
     private int tab = 0;
 
     private WebView webF7;
+    private FrameLayout f7Shell;
     private WebView webWiki;
     private WebView detailWeb;
     private ExoPlayer player;
@@ -303,7 +304,8 @@ public class MainActivity extends ComponentActivity {
         View target;
         if (index == 0) {
             if (webF7 == null) webF7 = buildWebView(HOME_F7);
-            target = webF7;
+            if (f7Shell == null) f7Shell = buildF7Shell();
+            target = f7Shell;
         } else if (index == 1) {
             if (webWiki == null) webWiki = buildWebView(HOME_WIKI);
             target = webWiki;
@@ -442,6 +444,42 @@ public class MainActivity extends ComponentActivity {
         });
         web.loadUrl(url);
         return web;
+    }
+
+    /**
+     * 周边页外壳：WebView + 右上角「分享」。
+     * 站点自己有一条顶栏，所以分享按钮做成小圆角浮层，不新增一行 App 顶栏，
+     * 也不改动站点快捷导航注入。
+     */
+    private FrameLayout buildF7Shell() {
+        FrameLayout shell = new FrameLayout(this);
+        shell.setBackgroundColor(getColor(R.color.paper));
+        shell.addView(webF7, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        TextView share = new TextView(this);
+        share.setText("分享");
+        share.setTextSize(11f);
+        share.setTextColor(getColor(R.color.accent));
+        share.setGravity(Gravity.CENTER);
+        share.setPadding(dp(12), dp(6), dp(12), dp(6));
+        share.setBackgroundResource(R.drawable.chip_bg);
+        share.setContentDescription("分享当前页面");
+        share.setElevation(dp(3));
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.gravity = Gravity.TOP | Gravity.END;
+        lp.setMargins(0, dp(8), dp(10), 0);
+        share.setOnClickListener(v -> shareF7Page());
+        shell.addView(share, lp);
+        return shell;
+    }
+
+    /** 分享周边页当前 URL；WebView 还没拿到 URL 时退回站点首页。 */
+    private void shareF7Page() {
+        String url = webF7 == null ? null : webF7.getUrl();
+        if (url == null || url.trim().isEmpty()) url = HOME_F7;
+        ShareUtil.shareUrl(this, "f7goods 周边", url);
     }
 
     private boolean openExternalIfNeeded(Uri uri) {
@@ -620,6 +658,11 @@ public class MainActivity extends ComponentActivity {
             @Override
             public void onBlockAuthor(Video v) {
                 confirmBlockAuthor(v);
+            }
+
+            @Override
+            public void onMore(Video v, int position) {
+                showCardMenu(v, position);
             }
         });
         biliList.setAdapter(adapter);
@@ -1375,6 +1418,8 @@ public class MainActivity extends ComponentActivity {
         addMineRow(root, "屏蔽管理", () -> showBlockSettings());
 
         addMineSection(root, "通用");
+        addMineRow(root, "播放设置", () ->
+                startActivity(new Intent(this, PlaybackSettingsActivity.class)));
         addMineRow(root, "贴吧设置", () -> {
             showTab(4);
             Intent intent = new Intent();
@@ -1900,6 +1945,111 @@ public class MainActivity extends ComponentActivity {
                 .show();
     }
 
+    // ================= 视频卡「⋯」菜单 =================
+
+    /**
+     * 卡片右上「⋯」的底部菜单：收藏 / 分享 / 分享作者 / 屏蔽作者 / 屏蔽标签。
+     * 复用现有收藏与屏蔽逻辑；动作都在独立 Dialog 里完成，不会落到卡片的点击/长按。
+     */
+    private void showCardMenu(Video v, int position) {
+        if (v == null) return;
+        final Dialog sheet = new Dialog(this);
+        sheet.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        sheet.setCanceledOnTouchOutside(true);
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackgroundResource(R.drawable.sheet_bg);
+        box.setPadding(dp(18), dp(10), dp(18), dp(18));
+
+        View handle = new View(this);
+        handle.setBackgroundColor(getColor(R.color.line));
+        LinearLayout.LayoutParams handleLp = new LinearLayout.LayoutParams(dp(36), dp(4));
+        handleLp.gravity = Gravity.CENTER_HORIZONTAL;
+        handleLp.topMargin = dp(2);
+        handleLp.bottomMargin = dp(8);
+        box.addView(handle, handleLp);
+
+        LinearLayout titleRow = new LinearLayout(this);
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title = new TextView(this);
+        title.setText("视频操作");
+        title.setTextSize(17f);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextColor(getColor(R.color.ink));
+        titleRow.addView(title, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        titleRow.addView(actionText("完成", getColor(R.color.accent), sheet::dismiss));
+        box.addView(titleRow);
+
+        final boolean fav = Prefs.isFavorite(this, v.id);
+        addMineRow(box, fav ? "取消收藏" : "收藏", () -> {
+            sheet.dismiss();
+            Prefs.toggleFavorite(this, v);
+            boolean now = Prefs.isFavorite(this, v.id);
+            Toast.makeText(this, now ? "已收藏" : "已取消收藏", Toast.LENGTH_SHORT).show();
+            if (adapter != null && position >= 0 && position < adapter.getItemCount()) {
+                adapter.notifyItemChanged(position);
+            }
+        });
+
+        addMineRow(box, "分享视频", () -> {
+            sheet.dismiss();
+            ShareUtil.shareVideo(this, v);
+        });
+
+        final String author = v.author == null ? "" : v.author.trim();
+        final String mid = v.mid == null ? "" : v.mid.trim();
+        if (!author.isEmpty() || ShareUtil.isValidMid(mid)) {
+            addMineRow(box, "分享作者", () -> {
+                sheet.dismiss();
+                ShareUtil.shareAuthor(this, mid, author);
+            });
+        }
+
+        if (ShareUtil.isValidMid(mid)) {
+            addMineRow(box, "屏蔽作者", () -> {
+                sheet.dismiss();
+                confirmBlockAuthor(v);
+            });
+        }
+
+        final String[] tags = BlockRules.splitTags(v.tags);
+        if (tags.length == 1) {
+            addMineRow(box, "屏蔽标签「" + tags[0] + "」", () -> {
+                sheet.dismiss();
+                confirmBlockTag(tags[0]);
+            });
+        } else if (tags.length > 1) {
+            addMineRow(box, "屏蔽标签…", () -> {
+                sheet.dismiss();
+                new AlertDialog.Builder(this)
+                        .setTitle("屏蔽哪个标签")
+                        .setItems(tags, (d, which) -> confirmBlockTag(tags[which]))
+                        .setNegativeButton("取消", null)
+                        .show();
+            });
+        }
+
+        sheet.setContentView(box);
+        Window win = sheet.getWindow();
+        if (win != null) {
+            win.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            win.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            WindowManager.LayoutParams lp = win.getAttributes();
+            lp.gravity = Gravity.BOTTOM;
+            lp.dimAmount = 0.35f;
+            win.setAttributes(lp);
+            win.setWindowAnimations(R.style.SheetAnimation);
+        }
+        sheet.show();
+        if (win != null) {
+            win.setLayout(getResources().getDisplayMetrics().widthPixels,
+                    WindowManager.LayoutParams.WRAP_CONTENT);
+        }
+    }
+
     // ================= 底部撤销提示 =================
 
     private void showUndoSnackbar(String message, Runnable undo) {
@@ -2277,7 +2427,8 @@ public class MainActivity extends ComponentActivity {
         new Thread(() -> {
             try {
                 String cid = BiliApi.fetchCid(bvid);
-                String stream = BiliApi.fetchStream(bvid, cid);
+                int defaultQn = PlaybackPrefs.defaultQuality(MainActivity.this);
+                String stream = BiliApi.fetchStream(bvid, cid, defaultQn > 0 ? defaultQn : 64);
                 runOnUiThread(() -> {
                     status.setVisibility(View.GONE);
                     startPlayer(stream, v);
@@ -3302,9 +3453,9 @@ public class MainActivity extends ComponentActivity {
             return String.valueOf(o.getJSONObject("data").optLong("cid"));
         }
 
-        static String fetchStream(String bvid, String cid) throws Exception {
+        static String fetchStream(String bvid, String cid, int qn) throws Exception {
             JSONObject o = getJson("https://api.bilibili.com/x/player/playurl?bvid=" + bvid
-                    + "&cid=" + cid + "&qn=64&fnval=0");
+                    + "&cid=" + cid + "&qn=" + qn + "&fnval=0");
             if (o.optInt("code") != 0) throw new Exception("playurl " + o.optInt("code"));
             JSONArray durl = o.getJSONObject("data").optJSONArray("durl");
             if (durl == null || durl.length() == 0) throw new Exception("no stream");

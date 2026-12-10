@@ -34,6 +34,9 @@ class BiliRvAdapter extends RecyclerView.Adapter<BiliRvAdapter.Holder> {
         void onBlockTag(String tag);
 
         void onBlockAuthor(MainActivity.Video v);
+
+        /** 卡片右上「⋯」：打开底部操作菜单，position 用于收藏后刷新星标。 */
+        void onMore(MainActivity.Video v, int position);
     }
 
     private static final int TAG_COLLAPSED = 5;
@@ -148,6 +151,11 @@ class BiliRvAdapter extends RecyclerView.Adapter<BiliRvAdapter.Holder> {
             callbacks.onOpen(v);
             return true;
         });
+        holder.more.setOnClickListener(x -> {
+            int pos = holder.getBindingAdapterPosition();
+            if (pos == RecyclerView.NO_POSITION) return;
+            callbacks.onMore(v, pos);
+        });
     }
 
     /** 标签行：无标签隐藏；≤5 个直接显示；超过 5 个可展开/收起。 */
@@ -245,6 +253,7 @@ class BiliRvAdapter extends RecyclerView.Adapter<BiliRvAdapter.Holder> {
         final TextView play;
         final TextView duration;
         final TextView star;
+        final TextView more;
         final ImageView cover;
 
         Holder(View itemView) {
@@ -257,6 +266,7 @@ class BiliRvAdapter extends RecyclerView.Adapter<BiliRvAdapter.Holder> {
             play = itemView.findViewById(R.id.play);
             duration = itemView.findViewById(R.id.duration);
             star = itemView.findViewById(R.id.star);
+            more = itemView.findViewById(R.id.cardMore);
             cover = itemView.findViewById(R.id.cover);
         }
     }
