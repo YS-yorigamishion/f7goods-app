@@ -1,0 +1,73 @@
+name: PR compile & lint
+
+# 每次向 main 开 PR / 更新 PR 时，编译 debug Java 并跑 lintDebug。
+# 只做质量门禁，不打包、不签名、不发布。
+
+on:
+  pull_request:
+    branches: [main]
+
+# 同一 PR 的新推送取消旧的运行，避免排队浪费。
+concurrency:
+  group: pr-compile-lint-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  compile-lint:
+    name: Compile & Lint (debug)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout (FluxTie submodule)
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Verify FluxTie submodule pin
+        run: |
+          git submodule status third_party/FluxTie
+          test "$(git -C third_party/FluxTie rev-parse HEAD)" = "e4bad908af74744a5b3c2f431b480df362e1c193"
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install SDK platform / build-tools
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-37.0" "build-tools;36.0.0" "platform-tools"
+
+      - name: Normalize Gradle wrapper line endings
+        # 仓库里的 gradlew 以 CRLF 入库，Linux runner 上 shebang 会变成 "sh\r" 而执行失败（exit 127）。
+        run: |
+          sed -i 's/\r$//' gradlew
+          chmod +x gradlew
+
+      - name: Set up Gradle (dependency + build cache)
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Compile debug Java
+        run: ./gradlew -p aggapp :app:compileDebugJavaWithJavac --stacktrace
+
+      - name: Lint debug
+        run: ./gradlew -p aggapp :app:lintDebug --stacktrace
+
+      - name: Upload lint reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: lint-results-debug
+          path: |
+            aggapp/app/build/reports/lint-results-debug.*
+          if-no-files-found: ignore
+          retention-days: 14
