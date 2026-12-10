@@ -47,6 +47,12 @@ jobs:
           yes | sdkmanager --licenses > /dev/null || true
           sdkmanager "platforms;android-37.0" "build-tools;36.0.0" "platform-tools"
 
+      - name: Normalize Gradle wrapper line endings
+        # 仓库里的 gradlew 以 CRLF 入库，Linux runner 上 shebang 会变成 "sh\r" 而执行失败（exit 127）。
+        run: |
+          sed -i 's/\r$//' gradlew
+          chmod +x gradlew
+
       - name: Set up Gradle (dependency + build cache)
         uses: gradle/actions/setup-gradle@v6
 
