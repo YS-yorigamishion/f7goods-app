@@ -10,6 +10,7 @@ import android.app.Dialog;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.ApplicationInfo;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
@@ -17,6 +18,10 @@ import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.util.Log;
 import android.util.LruCache;
 import android.view.Gravity;
 import android.view.View;
@@ -26,6 +31,9 @@ import android.view.WindowManager;
 import android.webkit.CookieManager;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -115,8 +123,35 @@ public class MainActivity extends ComponentActivity {
     private int loadSeq = 0;
     private int emptyRounds = 0;
     private boolean newestFirst = true;
-    private boolean loadingMore = false;
     private boolean biliHasMore = false;
+
+    // ===== 「加载更多」单一状态机（item 23 / 2.12.0 412 连点收敛）=====
+    private enum LoadState {IDLE, LOADING, RETRYABLE, COOLDOWN, END, ERROR}
+
+    private static final String LOAD_TAG = "F7Load";
+    /** 单轮总时长硬上限：到点中断在飞请求，落回 Retryable */
+    private static final int LOAD_HARD_TIMEOUT_MS = 22000;
+    /** 用户连点合并窗口 */
+    private static final long LOAD_CLICK_DEBOUNCE_MS = 300L;
+    private static final long COOLDOWN_DEFAULT_MS = 60000L;
+    private static final long COOLDOWN_MAX_MS = 120000L;
+    private static final long COOLDOWN_ESCALATE_WINDOW_MS = 10L * 60L * 1000L;
+
+    private LoadState loadState = LoadState.IDLE;
+    private final Handler loadHandler = new Handler(Looper.getMainLooper());
+    private Runnable loadTimeoutTask;
+    private Runnable cooldownTickTask;
+    private long cooldownUntil = 0L;
+    private long last412At = 0L;
+    private long cooldownMs = COOLDOWN_DEFAULT_MS;
+    private long lastLoadStartAt = 0L;
+    private long lastLoadClickAt = 0L;
+    private LoadToken loadToken;
+    private boolean lastLoadWasMore = false;
+    private String lastLoadErrorUrl = "";
+    private LinearLayout biliErrorBox;
+    private View biliErrorView;
+    private String lastLoadMoreText = "";
     private boolean pendingBiliRefresh = false;
     private boolean autoPaused = false;
     private long lastLoadAt = 0L;
@@ -174,9 +209,27 @@ public class MainActivity extends ComponentActivity {
             tabs[i].setOnClickListener(v -> showTab(index));
         }
         showTab(getPrefs().getInt("last_tab", 0));
+        // 冷启动静默检查更新：24 小时内最多一次，失败不打扰（手动入口在「我的 → 关于」）
+        UpdateChecker.maybeCheckOnStartup(this);
+    }
+
+    @Override
+    protected void onDestroy() {
+        cancelLoad("destroy");
+        loadHandler.removeCallbacksAndMessages(null);
+        if (detailWeb != null) {
+            HumanError.clearWebError(detailWeb);
+            detailWeb.destroy();
+            detailWeb = null;
+        }
+        super.onDestroy();
     }
 
     private void showTab(int index) {
+        // 切走视频页时取消在飞请求，避免迟到结果和后台重试继续占网络
+        if (index != 2 && loadState == LoadState.LOADING) {
+            cancelLoad("switch_tab");
+        }
         getPrefs().edit().putInt("last_tab", index).apply();
         closeOverlay();
         tab = index;
@@ -272,6 +325,28 @@ public class MainActivity extends ComponentActivity {
         CookieManager.getInstance().setAcceptThirdPartyCookies(web, true);
         web.setBackgroundColor(getColor(R.color.paper));
         web.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                HumanError.clearWebError(view);
+            }
+
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest request,
+                                        WebResourceError error) {
+                if (request == null || !request.isForMainFrame()) return;
+                HumanError.loadWebError(view, error == null ? null
+                        : String.valueOf(error.getDescription()));
+            }
+
+            @Override
+            public void onReceivedHttpError(WebView view, WebResourceRequest request,
+                                            WebResourceResponse response) {
+                if (request == null || !request.isForMainFrame() || response == null) return;
+                if (response.getStatusCode() >= 400) {
+                    HumanError.httpWebError(view, response.getStatusCode());
+                }
+            }
+
             @Override
             public void onPageFinished(WebView view, String url) {
                 // 每次加载完成都注入：站内跳转、回退、刷新后都把站点快捷导航搬到顶部
@@ -391,6 +466,13 @@ public class MainActivity extends ComponentActivity {
         biliStatus.setText("加载中…");
         root.addView(biliStatus);
 
+        // 统一错误视图：一句话 + 原因 + 重试 + 可折叠诊断信息
+        biliErrorBox = new LinearLayout(this);
+        biliErrorBox.setOrientation(LinearLayout.VERTICAL);
+        biliErrorBox.setPadding(dp(12), 0, dp(12), dp(8));
+        biliErrorBox.setVisibility(View.GONE);
+        root.addView(biliErrorBox);
+
         biliList = new RecyclerView(this);
         biliList.setPadding(dp(12), 0, dp(12), dp(12));
         biliList.setClipToPadding(true);
@@ -431,7 +513,8 @@ public class MainActivity extends ComponentActivity {
             @Override
             public void onScrolled(RecyclerView view, int dx, int dy) {
                 if (dy <= 0) return;
-                if (loadingMore || !biliHasMore) return;
+                if (isBiliLoading() || !biliHasMore) return;
+                if (loadState == LoadState.COOLDOWN || loadState == LoadState.END) return;
                 if (emptyRounds >= 5) return;
                 if (System.currentTimeMillis() - lastLoadAt < 1200L) return;
                 int last = layoutManager.findLastVisibleItemPosition();
@@ -450,11 +533,7 @@ public class MainActivity extends ComponentActivity {
         loadMoreView.setPadding(0, dp(12), 0, dp(12));
         loadMoreView.setTextColor(getColor(R.color.accent));
         loadMoreView.setText("加载更多");
-        loadMoreView.setOnClickListener(v -> {
-            if (loadingMore || !biliHasMore) return;
-            emptyRounds = 0;
-            loadBili(true);
-        });
+        loadMoreView.setOnClickListener(v -> onLoadMoreClicked());
         root.addView(loadMoreView, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         rebuildChips();
@@ -463,16 +542,54 @@ public class MainActivity extends ComponentActivity {
 
     private void updateLoadMoreView() {
         if (loadMoreView == null) return;
-        if (loadingMore) {
-            loadMoreView.setText("加载中…");
-            loadMoreView.setTextColor(getColor(R.color.muted));
-        } else if (biliHasMore) {
-            loadMoreView.setText("加载更多");
-            loadMoreView.setTextColor(getColor(R.color.accent));
+        String text;
+        int color;
+        if (loadState == LoadState.LOADING) {
+            text = "加载中…";
+            color = getColor(R.color.muted);
+        } else if (loadState == LoadState.COOLDOWN) {
+            text = cooldownText();
+            color = getColor(R.color.muted);
+        } else if (loadState == LoadState.END || !biliHasMore) {
+            text = "没有更多了";
+            color = getColor(R.color.muted);
         } else {
-            loadMoreView.setText("没有更多了");
-            loadMoreView.setTextColor(getColor(R.color.muted));
+            text = "加载更多";
+            color = getColor(R.color.accent);
         }
+        loadMoreView.setText(text);
+        loadMoreView.setTextColor(color);
+        if (!text.equals(lastLoadMoreText)) {
+            lastLoadMoreText = text;
+            logLoad(loadSeq, lastLoadWasMore, 0L, "ui:" + text);
+        }
+    }
+
+    private boolean isBiliLoading() {
+        return loadState == LoadState.LOADING;
+    }
+
+    private String cooldownText() {
+        long left = Math.max(1L, (cooldownUntil - SystemClock.elapsedRealtime() + 999L) / 1000L);
+        return "B 站风控 412，" + left + " 秒后可重试";
+    }
+
+    /** 底部「加载更多」点击：同步占位 + 300ms 连点合并 + 冷却期不发请求。 */
+    private void onLoadMoreClicked() {
+        long now = SystemClock.elapsedRealtime();
+        if (now - lastLoadClickAt < LOAD_CLICK_DEBOUNCE_MS) {
+            lastLoadClickAt = now;
+            return;
+        }
+        lastLoadClickAt = now;
+        if (isBiliLoading()) return;
+        if (loadState == LoadState.COOLDOWN) {
+            updateLoadMoreView();
+            return;
+        }
+        if (!biliHasMore || loadState == LoadState.END) return;
+        emptyRounds = 0;
+        loadBili(true);
     }
 
     private void rebuildChips() {
@@ -555,7 +672,35 @@ public class MainActivity extends ComponentActivity {
             pendingBiliRefresh = true;
             return;
         }
+        // 412 冷却期内所有入口（加载更多 / 刷新 / 切分类 / 登录态刷新）都不再发请求，
+        // 冷却结束由倒计时自动复位，不依赖用户点刷新。
+        if (loadState == LoadState.COOLDOWN) {
+            updateLoadMoreView();
+            updateBiliStatus(null);
+            return;
+        }
+        if (loadState == LoadState.LOADING) {
+            if (!more) {
+                cancelLoad("refresh");
+            } else {
+                return;
+            }
+        }
+        if (more) {
+            if (loadState == LoadState.COOLDOWN) {
+                updateLoadMoreView();
+                return;
+            }
+            if (loadState == LoadState.END || !biliHasMore) return;
+            if (emptyRounds >= 5) return;
+        }
         final int seq = ++loadSeq;
+        final LoadToken token = new LoadToken(seq);
+        loadToken = token;
+        loadState = LoadState.LOADING;
+        lastLoadWasMore = more;
+        lastLoadStartAt = SystemClock.elapsedRealtime();
+        hideBiliError();
         String loginCookie = BiliAuth.isLoggedIn(this) ? BiliAuth.cookie(this) : null;
         DirectBili.setLoginCookie(loginCookie);
         BiliSearch.setLoginCookie(loginCookie);
@@ -563,7 +708,6 @@ public class MainActivity extends ComponentActivity {
         final List<Video> backup = new ArrayList<>(videos);
         final int page;
         if (more) {
-            if (loadingMore) return;
             page = biliPage + 1;
         } else {
             page = 1;
@@ -577,115 +721,308 @@ public class MainActivity extends ComponentActivity {
             if (adapter != null) adapter.submit(new ArrayList<>());
             biliStatus.setText("加载中…");
         }
-        loadingMore = true;
+        lastLoadErrorUrl = (base.isEmpty() || "direct".equalsIgnoreCase(base))
+                ? "https://api.bilibili.com" : base;
         updateLoadMoreView();
+        scheduleLoadTimeout(seq, token);
+        logLoad(seq, more, 0L, "start");
         new Thread(() -> {
+            final long startedAt = SystemClock.elapsedRealtime();
+            String mode;
             try {
                 Result r;
-                String mode;
                 if (base.isEmpty() || "direct".equalsIgnoreCase(base)) {
                     // 直连优先。分页游标由 DirectBili 自己按「时间窗口 + 页码」维护，
                     // 失败时不再把空结果当成「到底」，也不切到 wbi 的另一套页码
                     // （两套页码错位会把已显示的内容再拿一遍，表现成静默停住）。
                     try {
                         // AI 内容不再在抓取阶段丢弃：保留完整列表，交给客户端规则统一过滤
-                        r = DirectBili.fetch(category, false, page, newestFirst);
+                        r = DirectBili.fetch(category, false, page, newestFirst, token);
                         mode = "B 站抓取";
-                    } catch (Exception directError) {
-                        if (page > 1) {
-                            Result failed = new Result();
-                            failed.warning = describeError(directError);
-                            failed.hasMore = true;
-                            r = failed;
-                            mode = "B 站抓取";
-                        } else {
+                        if (r.items.isEmpty() && r.error != null) {
+                            token.check();
                             // 首屏失败才换 wbi 签名接口兜底；后续页继续用同一套游标重试
-                            r = BiliSearch.fetch(category, false, page);
+                            r = BiliSearch.fetch(category, false, page, token);
                             mode = "抓取失败，已用 wbi";
                         }
+                    } catch (LoadCancelledException | Bili412Exception e) {
+                        throw e;
+                    } catch (Exception directError) {
+                        token.check();
+                        // 首屏失败才换 wbi 签名接口兜底；后续页继续用同一套游标重试
+                        r = BiliSearch.fetch(category, false, page, token);
+                        mode = "抓取失败，已用 wbi";
                     }
                 } else {
                     try {
                         // 让 BFF 原样返回，AI 过滤同样放在客户端，保证「查看已屏蔽」能看到原因
-                        r = BiliApi.fetch(base, category, false, (page - 1) * 40);
+                        r = BiliApi.fetch(base, category, false, (page - 1) * 40, token);
                         mode = "BFF " + base;
+                    } catch (LoadCancelledException | Bili412Exception e) {
+                        throw e;
                     } catch (Exception bffError) {
+                        token.check();
                         try {
-                            r = DirectBili.fetch(category, false, page, newestFirst);
+                            r = DirectBili.fetch(category, false, page, newestFirst, token);
                             mode = "BFF 不可用，已直连 B 站";
+                            if (r.items.isEmpty() && r.error != null) {
+                                token.check();
+                                r = BiliSearch.fetch(category, false, page, token);
+                                mode = "BFF 与抓取均失败，已用搜索接口";
+                            }
+                        } catch (LoadCancelledException | Bili412Exception e) {
+                            throw e;
                         } catch (Exception directError) {
-                            r = BiliSearch.fetch(category, false, page);
+                            token.check();
+                            r = BiliSearch.fetch(category, false, page, token);
                             mode = "BFF 与抓取均失败，已用搜索接口";
                         }
                     }
                 }
+                token.check();
                 final Result result = r;
+                if (result.items.isEmpty() && result.error != null) {
+                    throw result.error;
+                }
                 final String modeText = mode;
-                runOnUiThread(() -> {
-                    if (seq != loadSeq) return;
-                    loadingMore = false;
-                    int added = 0;
-                    for (Video v : result.items) {
-                        if (videoIds.add(v.id)) {
-                            videos.add(v);
-                            added++;
-                        }
-                    }
-                    videos.sort((a, b) -> String.valueOf(b.publishedAt)
-                            .compareTo(String.valueOf(a.publishedAt)));
-                    if (!videos.isEmpty()) VideoCache.save(MainActivity.this, videos);
-                    biliPage = page;
-                    biliHasMore = result.hasMore;
-                    lastLoadAt = System.currentTimeMillis();
-                    statusMode = modeText;
-                    statusWarning = result.warning;
-                    if (more && added == 0 && result.hasMore) {
-                        emptyRounds++;
-                        if (emptyRounds < 5) {
-                            // 本页全是重复/被接口过滤的内容：自动再翻几页（有上限，不会死循环）
-                            if (biliList != null) biliList.postDelayed(() -> loadBili(true), 500);
-                        }
-                    } else if (added > 0) {
-                        emptyRounds = 0;
-                    }
-                    String extra = null;
-                    if (added == 0 && result.hasMore && emptyRounds >= 5) {
-                        extra = "多次没有新内容，点「加载更多」重试";
-                    }
-                    applyBlockFilter();
-                    if (videos.isEmpty() && biliStatus != null) {
-                        biliStatus.setText(withWarning(
-                                (statusMode.isEmpty() ? "" : statusMode + " · ")
-                                        + "没有拿到内容，点「刷新」或检查网络", statusWarning));
-                    } else if (extra != null) {
-                        updateBiliStatus(extra);
-                    }
-                });
+                runOnUiThread(() -> applyLoadSuccess(seq, more, page, result, modeText,
+                        SystemClock.elapsedRealtime() - startedAt));
+            } catch (Bili412Exception e) {
+                runOnUiThread(() -> onLoad412(seq, SystemClock.elapsedRealtime() - startedAt));
+            } catch (LoadCancelledException ignored) {
+                // 超时 / 切 tab / 刷新 / 412 已经写好对应状态，这里不落 UI，避免迟到结果回写
             } catch (Exception e) {
-                runOnUiThread(() -> {
-                    if (seq != loadSeq) return;
-                    loadingMore = false;
-                    if (videos.isEmpty()) {
-                        List<Video> cached = VideoCache.load(MainActivity.this);
-                        if (!cached.isEmpty()) {
-                            videos.addAll(cached);
-                            for (Video v : cached) videoIds.add(v.id);
-                            statusMode = "离线缓存";
-                            statusWarning = null;
-                            applyBlockFilter();
-                            updateLoadMoreView();
-                            return;
-                        }
-                    }
-                    if (videos.isEmpty() && !backup.isEmpty()) {
-                        videos.addAll(backup);
-                        applyBlockFilter();
-                    }
-                    biliStatus.setText("加载失败：" + describeError(e));
-                    updateLoadMoreView();
-                });
+                final Exception error = e;
+                runOnUiThread(() -> applyLoadError(seq, more, error, backup,
+                        SystemClock.elapsedRealtime() - startedAt));
             }
         }, "bili-load").start();
+    }
+
+    private void applyLoadSuccess(int seq, boolean more, int page, Result result,
+                                  String modeText, long elapsed) {
+        if (seq != loadSeq || isFinishing() || isDestroyed()) return;
+        cancelLoadTimeout();
+        loadToken = null;
+        int added = 0;
+        for (Video v : result.items) {
+            if (videoIds.add(v.id)) {
+                videos.add(v);
+                added++;
+            }
+        }
+        videos.sort((a, b) -> String.valueOf(b.publishedAt)
+                .compareTo(String.valueOf(a.publishedAt)));
+        if (!videos.isEmpty()) VideoCache.save(MainActivity.this, videos);
+        biliPage = page;
+        biliHasMore = result.hasMore;
+        lastLoadAt = System.currentTimeMillis();
+        statusMode = modeText;
+        statusWarning = result.warning;
+        if (more && added == 0 && result.hasMore) {
+            emptyRounds++;
+        } else if (added > 0) {
+            emptyRounds = 0;
+        }
+        if (!result.hasMore) {
+            loadState = LoadState.END;
+        } else if (emptyRounds >= 5) {
+            loadState = LoadState.RETRYABLE;
+        } else {
+            loadState = LoadState.IDLE;
+        }
+        if (videos.isEmpty() && !result.hasMore) loadState = LoadState.ERROR;
+        String extra = null;
+        if (added == 0 && result.hasMore && emptyRounds >= 5) {
+            extra = "多次没有新内容，点「加载更多」重试";
+        }
+        applyBlockFilter();
+        if (videos.isEmpty() && biliStatus != null) {
+            String text = withWarning(
+                    (statusMode.isEmpty() ? "" : statusMode + " · ")
+                            + "没有拿到内容，点「刷新」或检查网络", statusWarning);
+            if (extra != null) text = text + " · " + extra;
+            biliStatus.setText(text);
+        } else if (extra != null) {
+            updateBiliStatus(extra);
+        }
+        logLoad(seq, more, elapsed, added > 0 ? "success" : "empty");
+        if (more && added == 0 && result.hasMore && emptyRounds < 5 && biliList != null) {
+            // 本页全是重复/被接口过滤的内容：自动再翻几页（有上限，不会死循环）
+            biliList.postDelayed(() -> {
+                if (seq == loadSeq && loadState == LoadState.IDLE) {
+                    loadBili(true);
+                }
+            }, 500L);
+        }
+    }
+
+    private void applyLoadError(int seq, boolean more, Exception e, List<Video> backup,
+                                long elapsed) {
+        if (seq != loadSeq || isFinishing() || isDestroyed()) return;
+        cancelLoadTimeout();
+        loadToken = null;
+        loadState = LoadState.RETRYABLE;
+        HumanError error = HumanError.from(e, lastLoadErrorUrl);
+        if (videos.isEmpty()) {
+            List<Video> cached = VideoCache.load(MainActivity.this);
+            if (!cached.isEmpty()) {
+                videos.addAll(cached);
+                for (Video v : cached) videoIds.add(v.id);
+                statusMode = "离线缓存";
+                statusWarning = null;
+                applyBlockFilter();
+                showBiliError(error, more);
+                logLoad(seq, more, elapsed, "network");
+                return;
+            }
+        }
+        if (videos.isEmpty() && !backup.isEmpty()) {
+            videos.addAll(backup);
+            applyBlockFilter();
+        }
+        showBiliError(error, more);
+        if (videos.isEmpty()) {
+            biliStatus.setText("加载失败：" + error.title);
+        } else {
+            updateBiliStatus("加载失败：" + error.title);
+        }
+        updateLoadMoreView();
+        logLoad(seq, more, elapsed, "network");
+    }
+
+    private void onLoad412(int seq, long elapsed) {
+        if (seq != loadSeq || isFinishing() || isDestroyed()) return;
+        cancelLoadTimeout();
+        loadToken = null;
+        long now = SystemClock.elapsedRealtime();
+        if (last412At > 0 && now - last412At <= COOLDOWN_ESCALATE_WINDOW_MS) {
+            cooldownMs = Math.min(COOLDOWN_MAX_MS,
+                    Math.max(COOLDOWN_DEFAULT_MS, cooldownMs * 2L));
+        } else {
+            cooldownMs = COOLDOWN_DEFAULT_MS;
+        }
+        last412At = now;
+        cooldownUntil = now + cooldownMs;
+        // 412 后默认还有内容可试：冷却结束按钮回到「加载更多」。
+        // 首屏刷新被 412 打断时把游标留在页 1，冷却后点「加载更多」重新拉首屏。
+        biliHasMore = true;
+        if (!lastLoadWasMore) biliPage = 0;
+        loadState = LoadState.COOLDOWN;
+        updateLoadMoreView();
+        updateBiliStatus(null);
+        showBiliError(HumanError.risk412(HumanError.hostOf(lastLoadErrorUrl)), null);
+        startCooldownTick();
+        logLoad(seq, lastLoadWasMore, elapsed, "412");
+    }
+
+    /** 单飞取消：切 tab / 刷新 / 新轮次 / 退出时中断在飞请求，迟到结果按 epoch 丢弃。 */
+    private void cancelLoad(String reason) {
+        if (loadState != LoadState.LOADING) return;
+        LoadToken token = loadToken;
+        loadToken = null;
+        if (token != null) token.abort();
+        final int epoch = loadSeq;
+        loadSeq++;
+        cancelLoadTimeout();
+        stopCooldownTick();
+        loadState = LoadState.RETRYABLE;
+        updateLoadMoreView();
+        updateBiliStatus(null);
+        logLoad(epoch, lastLoadWasMore, 0L, "cancelled:" + reason);
+    }
+
+    private void scheduleLoadTimeout(int seq, LoadToken token) {
+        cancelLoadTimeout();
+        loadTimeoutTask = () -> {
+            loadTimeoutTask = null;
+            if (seq != loadSeq || loadState != LoadState.LOADING) return;
+            token.abort();
+            loadToken = null;
+            loadSeq++;
+            loadState = LoadState.RETRYABLE;
+            HumanError error = HumanError.from(
+                    new java.net.SocketTimeoutException("load timeout"), lastLoadErrorUrl);
+            updateLoadMoreView();
+            updateBiliStatus("加载超时，请重试");
+            showBiliError(error, lastLoadWasMore);
+            logLoad(seq, lastLoadWasMore, LOAD_HARD_TIMEOUT_MS, "timeout");
+        };
+        loadHandler.postDelayed(loadTimeoutTask, LOAD_HARD_TIMEOUT_MS);
+    }
+
+    private void cancelLoadTimeout() {
+        if (loadTimeoutTask != null) {
+            loadHandler.removeCallbacks(loadTimeoutTask);
+            loadTimeoutTask = null;
+        }
+    }
+
+    private void startCooldownTick() {
+        stopCooldownTick();
+        cooldownTickTask = new Runnable() {
+            @Override
+            public void run() {
+                if (loadState != LoadState.COOLDOWN) {
+                    cooldownTickTask = null;
+                    return;
+                }
+                if (SystemClock.elapsedRealtime() >= cooldownUntil) {
+                    cooldownTickTask = null;
+                    loadState = biliHasMore ? LoadState.IDLE : LoadState.END;
+                    updateLoadMoreView();
+                    updateBiliStatus(null);
+                    hideBiliError();
+                    logLoad(loadSeq, lastLoadWasMore, 0L, "cooldown_end");
+                    return;
+                }
+                updateLoadMoreView();
+                updateBiliStatus(null);
+                loadHandler.postDelayed(this, 1000L);
+            }
+        };
+        loadHandler.post(cooldownTickTask);
+    }
+
+    private void stopCooldownTick() {
+        if (cooldownTickTask != null) {
+            loadHandler.removeCallbacks(cooldownTickTask);
+            cooldownTickTask = null;
+        }
+    }
+
+    private void showBiliError(HumanError error, boolean more) {
+        showBiliError(error, more ? () -> {
+            if (loadState == LoadState.COOLDOWN) return;
+            emptyRounds = 0;
+            loadBili(true);
+        } : () -> loadBili(false));
+    }
+
+    private void showBiliError(HumanError error, Runnable retry) {
+        if (biliErrorBox == null) return;
+        biliErrorBox.removeAllViews();
+        biliErrorView = error.buildView(this, retry);
+        biliErrorBox.addView(biliErrorView);
+        biliErrorBox.setVisibility(View.VISIBLE);
+    }
+
+    private void hideBiliError() {
+        if (biliErrorBox == null) return;
+        biliErrorBox.removeAllViews();
+        biliErrorBox.setVisibility(View.GONE);
+        biliErrorView = null;
+    }
+
+    private void logLoad(int epoch, boolean more, long elapsedMs, String reason) {
+        try {
+            ApplicationInfo info = getApplicationInfo();
+            if ((info.flags & ApplicationInfo.FLAG_DEBUGGABLE) == 0) return;
+        } catch (Exception ignored) {
+            return;
+        }
+        Log.d(LOAD_TAG, "epoch=" + epoch + " round=" + (more ? "more" : "refresh")
+                + " elapsed=" + elapsedMs + "ms reason=" + reason);
     }
 
     /**
@@ -713,15 +1050,26 @@ public class MainActivity extends ComponentActivity {
     private void updateBiliStatus(String extra) {
         if (biliStatus == null) return;
         if (videos.isEmpty()) {
+            if (loadState == LoadState.COOLDOWN) {
+                biliStatus.setText(cooldownText());
+            } else if (loadState == LoadState.LOADING) {
+                biliStatus.setText("加载中…");
+            } else if (loadState == LoadState.END) {
+                biliStatus.setText("没有更多了");
+            } else if (loadState == LoadState.IDLE || loadState == LoadState.RETRYABLE) {
+                biliStatus.setText("点「加载更多」重试");
+            }
             return;
         }
         StringBuilder sb = new StringBuilder();
         if (statusMode != null && !statusMode.isEmpty()) sb.append(statusMode).append(" · ");
         sb.append("已加载 ").append(videos.size()).append(" 条");
         sb.append(" · 屏蔽 ").append(blockedDecisions.size());
-        if (loadingMore) {
+        if (loadState == LoadState.LOADING) {
             sb.append(" · 继续加载…");
-        } else if (!biliHasMore) {
+        } else if (loadState == LoadState.COOLDOWN) {
+            sb.append(" · ").append(cooldownText());
+        } else if (loadState == LoadState.END || !biliHasMore) {
             sb.append(" · 没有更多了");
         }
         if (extra != null && !extra.isEmpty()) sb.append(" · ").append(extra);
@@ -735,9 +1083,7 @@ public class MainActivity extends ComponentActivity {
     }
 
     private static String describeError(Exception e) {
-        if (e == null) return "未知错误";
-        String msg = e.getMessage();
-        return msg == null || msg.trim().isEmpty() ? e.getClass().getSimpleName() : msg;
+        return HumanError.from(e, null).title;
     }
 
     private static String withWarning(String text, String warning) {
@@ -761,14 +1107,8 @@ public class MainActivity extends ComponentActivity {
         title.setTextColor(getColor(R.color.ink));
         root.addView(title);
 
+        addMineSection(root, "内容");
         addMineRow(root, "收藏夹", () -> openFavorites());
-        addMineRow(root, "屏蔽管理", () -> showBlockSettings());
-        addMineRow(root, "贴吧设置", () -> {
-            showTab(4);
-            Intent intent = new Intent();
-            intent.setClassName(this, "com.huanchengfly.tieba.post.SettingsActivity");
-            startActivity(intent);
-        });
         addMineRow(root, "B 站账号", () -> {
             if (BiliAuth.isLoggedIn(this)) {
                 String name = BiliAuth.userName(this);
@@ -785,19 +1125,44 @@ public class MainActivity extends ComponentActivity {
                 startActivity(new Intent(this, BiliLoginActivity.class));
             }
         });
-        addMineRow(root, "崩溃日志", () -> showCrashLog());
-        // BFF 地址不再是普通设置项：解锁开发者选项后才出现（连点「关于」里的版本号 7 次）
-        if (sp.getBoolean("devUnlocked", false)) {
-            addMineRow(root, "开发者选项", () -> showDevOptions());
-        }
+
+        addMineSection(root, "屏蔽");
+        addMineRow(root, "屏蔽管理", () -> showBlockSettings());
+
+        addMineSection(root, "通用");
+        addMineRow(root, "贴吧设置", () -> {
+            showTab(4);
+            Intent intent = new Intent();
+            intent.setClassName(this, "com.huanchengfly.tieba.post.SettingsActivity");
+            startActivity(intent);
+        });
         addMineRow(root, "清除缓存与 Cookie", () -> {
             if (webF7 != null) webF7.clearCache(true);
             if (webWiki != null) webWiki.clearCache(true);
             CookieManager.getInstance().removeAllCookies(null);
             Toast.makeText(this, "已清除", Toast.LENGTH_SHORT).show();
         });
-        addMineRow(root, "关于", () -> showAbout());
+        addMineRow(root, "崩溃日志", () -> showCrashLog());
+        // BFF 地址不再是普通设置项：解锁开发者选项后才出现（连点「关于」里的版本号 7 次）
+        if (sp.getBoolean("devUnlocked", false)) {
+            addMineRow(root, "开发者选项", () -> showDevOptions());
+        }
+
+        addMineSection(root, "关于");
+        addMineRow(root, "检查更新", () -> UpdateChecker.check(this, true));
+        addMineRow(root, "隐私说明", () -> AboutPage.showPrivacy(this));
+        addMineRow(root, "开源许可", () -> AboutPage.showLicenses(this));
+        addMineRow(root, "版本 " + AboutPage.versionText(this), () -> showAbout());
         return sv;
+    }
+
+    private void addMineSection(LinearLayout parent, String title) {
+        TextView label = new TextView(this);
+        label.setText(title);
+        label.setTextSize(11f);
+        label.setTextColor(getColor(R.color.muted));
+        label.setPadding(dp(6), dp(18), dp(6), dp(0));
+        parent.addView(label);
     }
 
     private String getAppVersionName() {
@@ -811,34 +1176,12 @@ public class MainActivity extends ComponentActivity {
     // ================= About / developer options =================
 
     /**
-     * 关于页：只放版本与说明，不再出现 BFF 字样。
+     * 关于页：版本、构建时间、数据来源、隐私说明、开源许可、检查更新。
      * 版本号连点 7 次解锁「开发者选项」（与 Android 系统「关于手机」的解锁方式一致），
      * 聚合服务地址（BFF）只出现在开发者选项里，普通用户看不到。
      */
     private void showAbout() {
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(20), dp(4), dp(20), dp(4));
-
-        TextView version = new TextView(this);
-        version.setText("v" + getAppVersionName());
-        version.setTextSize(15f);
-        version.setTextColor(getColor(R.color.accent));
-        version.setPadding(0, dp(8), 0, dp(10));
-        version.setOnClickListener(v -> onVersionTap());
-        box.addView(version);
-
-        TextView desc = new TextView(this);
-        desc.setText("周边 / Wiki 使用网页直连；视频页默认直连 B 站，按发布时间倒序加载。");
-        desc.setTextSize(13f);
-        desc.setTextColor(getColor(R.color.ink));
-        box.addView(desc);
-
-        new AlertDialog.Builder(this)
-                .setTitle("关于 f7goods 聚合")
-                .setView(box)
-                .setPositiveButton("好", null)
-                .show();
+        AboutPage.show(this, this::onVersionTap);
     }
 
     private void onVersionTap() {
@@ -1747,6 +2090,28 @@ public class MainActivity extends ComponentActivity {
         tiebaWeb.setBackgroundColor(getColor(R.color.paper));
         tiebaWeb.setWebViewClient(new WebViewClient() {
             @Override
+            public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                HumanError.clearWebError(view);
+            }
+
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest request,
+                                        WebResourceError error) {
+                if (request == null || !request.isForMainFrame()) return;
+                HumanError.loadWebError(view, error == null ? null
+                        : String.valueOf(error.getDescription()));
+            }
+
+            @Override
+            public void onReceivedHttpError(WebView view, WebResourceRequest request,
+                                            WebResourceResponse response) {
+                if (request == null || !request.isForMainFrame() || response == null) return;
+                if (response.getStatusCode() >= 400) {
+                    HumanError.httpWebError(view, response.getStatusCode());
+                }
+            }
+
+            @Override
             public void onPageFinished(WebView view, String url) {
                 view.postDelayed(() -> extractTieba(0), 1200);
             }
@@ -1969,6 +2334,28 @@ public class MainActivity extends ComponentActivity {
         detailWeb.setBackgroundColor(getColor(R.color.paper));
         detailWeb.setWebViewClient(new WebViewClient() {
             @Override
+            public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                HumanError.clearWebError(view);
+            }
+
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest request,
+                                        WebResourceError error) {
+                if (request == null || !request.isForMainFrame()) return;
+                HumanError.loadWebError(view, error == null ? null
+                        : String.valueOf(error.getDescription()));
+            }
+
+            @Override
+            public void onReceivedHttpError(WebView view, WebResourceRequest request,
+                                            WebResourceResponse response) {
+                if (request == null || !request.isForMainFrame() || response == null) return;
+                if (response.getStatusCode() >= 400) {
+                    HumanError.httpWebError(view, response.getStatusCode());
+                }
+            }
+
+            @Override
             public boolean shouldOverrideUrlLoading(WebView view, android.webkit.WebResourceRequest request) {
                 return openExternalIfNeeded(request.getUrl());
             }
@@ -2118,6 +2505,52 @@ public class MainActivity extends ComponentActivity {
         }
     }
 
+    /**
+     * 一轮加载的取消令牌：网络层把当前 HttpURLConnection 挂进来，
+     * 超时 / 切 tab / 刷新 / 412 时 abort() 直接断开连接，配合 epoch 丢弃迟到结果。
+     */
+    static final class LoadToken {
+        final int epoch;
+        volatile boolean aborted;
+        volatile HttpURLConnection conn;
+
+        LoadToken(int epoch) {
+            this.epoch = epoch;
+        }
+
+        void check() throws LoadCancelledException {
+            if (aborted) throw new LoadCancelledException();
+        }
+
+        void attach(HttpURLConnection connection) throws LoadCancelledException {
+            conn = connection;
+            if (aborted) {
+                disconnect();
+                throw new LoadCancelledException();
+            }
+        }
+
+        void detach(HttpURLConnection connection) {
+            if (conn == connection) conn = null;
+        }
+
+        void abort() {
+            aborted = true;
+            disconnect();
+        }
+
+        private void disconnect() {
+            HttpURLConnection connection = conn;
+            conn = null;
+            if (connection != null) {
+                try {
+                    connection.disconnect();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
     static class Result {
         List<Video> items = new ArrayList<>();
         int total;
@@ -2125,6 +2558,8 @@ public class MainActivity extends ComponentActivity {
         boolean hasMore;
         /** 非空表示这次加载有可重试的失败（网络 / 风控 / 接口错误），不是「到底」 */
         String warning;
+        /** 抓取层吞掉的异常：空结果时抛回上层，走统一错误视图与重试 */
+        Exception error;
     }
 
     static class DirectBili {
@@ -2255,7 +2690,8 @@ public class MainActivity extends ComponentActivity {
             }
         }
 
-        static Result fetch(String category, boolean blockAi, int page, boolean newestFirst) throws Exception {
+        static Result fetch(String category, boolean blockAi, int page, boolean newestFirst,
+                            LoadToken token) throws Exception {
             final int safePage = Math.max(1, page);
             if (safePage <= 1) resetWindows();
             final int myGeneration = generation;
@@ -2264,8 +2700,10 @@ public class MainActivity extends ComponentActivity {
             List<Video> pool = new ArrayList<>();
             int aiDropped = 0;
             String warning = null;
+            Exception failure = null;
             int rounds = 0;
             while (rounds < MAX_ROUNDS && pool.size() < limit && myGeneration == generation) {
+                token.check();
                 Window w;
                 synchronized (LOCK) {
                     if (WINDOWS.isEmpty()) break;
@@ -2273,12 +2711,17 @@ public class MainActivity extends ComponentActivity {
                 }
                 TermResult tr;
                 try {
-                    tr = fetchQuery(new Query(TERMS[0], w.begin, w.end, w.page), blockAi, newestFirst);
+                    tr = fetchQuery(new Query(TERMS[0], w.begin, w.end, w.page),
+                            blockAi, newestFirst, token);
+                } catch (LoadCancelledException | Bili412Exception e) {
+                    throw e;
                 } catch (Exception e) {
-                    // 网络 / 风控失败：窗口与页码原地保留，下次刷新的还是这一页，不当成「到底」
+                    // 网络失败：窗口与页码原地保留，下次刷新还是这一页，不当成「到底」
                     warning = describeError(e);
+                    failure = e;
                     break;
                 }
+                token.check();
                 rounds++;
                 if (myGeneration != generation) break;
                 aiDropped += tr.aiDropped;
@@ -2328,10 +2771,12 @@ public class MainActivity extends ComponentActivity {
             r.total = pool.size();
             r.aiDropped = aiDropped;
             r.warning = warning;
+            r.error = failure;
             r.hasMore = !WINDOWS.isEmpty();
             return r;
         }
-        private static TermResult fetchQuery(Query q, boolean blockAi, boolean newestFirst) throws Exception {
+        private static TermResult fetchQuery(Query q, boolean blockAi, boolean newestFirst,
+                                             LoadToken token) throws Exception {
             TermResult tr = new TermResult();
             String url = API + "?search_type=video&page=" + q.page
                     + "&order=" + (newestFirst ? "pubdate" : "totalrank")
@@ -2340,20 +2785,28 @@ public class MainActivity extends ComponentActivity {
                     ? "&pubtime_begin_s=" + q.begin + "&pubtime_end_s=" + q.end
                     : "")
                     + "&keyword=" + URLEncoder.encode(q.term, "UTF-8");
-            String cookie = loginCookie != null ? loginCookie : fetchCookie();
+            String cookie = loginCookie != null ? loginCookie : fetchCookie(token);
             String body;
             try {
-                body = request(url, cookie);
+                body = request(url, cookie, token);
+            } catch (Bili412Exception e) {
+                throw e;
+            } catch (LoadCancelledException e) {
+                throw e;
             } catch (Exception first) {
+                token.check();
                 Thread.sleep(800);
-                cookie = fetchCookie();
-                body = request(url, cookie);
+                token.check();
+                cookie = fetchCookie(token);
+                body = request(url, cookie, token);
             }
             JSONObject o = new JSONObject(body);
             int code = o.optInt("code");
+            if (code == -412) {
+                throw new Bili412Exception("B 站搜索返回 -412（风控限流）");
+            }
             if (code != 0) {
-                throw new Exception("B 站搜索返回 " + code
-                        + (code == -412 ? "（风控限流）" : "") + " " + o.optString("message"));
+                throw new Exception("B 站搜索返回 " + code + " " + o.optString("message"));
             }
             JSONObject data = o.optJSONObject("data");
             if (data == null) return tr;
@@ -2396,29 +2849,40 @@ public class MainActivity extends ComponentActivity {
             return tr;
         }
 
-        private static String request(String url, String cookie) throws Exception {
+        private static String request(String url, String cookie, LoadToken token) throws Exception {
             HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
-            conn.setConnectTimeout(6000);
-            conn.setReadTimeout(12000);
-            conn.setRequestProperty("User-Agent",
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
-            conn.setRequestProperty("Referer", "https://search.bilibili.com/");
-            conn.setRequestProperty("Accept", "application/json, text/plain, */*");
-            conn.setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9");
-            if (cookie != null && !cookie.isEmpty()) {
-                conn.setRequestProperty("Cookie", cookie);
+            token.attach(conn);
+            try {
+                conn.setConnectTimeout(6000);
+                conn.setReadTimeout(12000);
+                conn.setRequestProperty("User-Agent",
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+                conn.setRequestProperty("Referer", "https://search.bilibili.com/");
+                conn.setRequestProperty("Accept", "application/json, text/plain, */*");
+                conn.setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9");
+                if (cookie != null && !cookie.isEmpty()) {
+                    conn.setRequestProperty("Cookie", cookie);
+                }
+                int code = conn.getResponseCode();
+                InputStream in = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
+                String body = BiliApi.readAll(in);
+                if (code == 412) throw new Bili412Exception("B 站 HTTP 412（风控限流）");
+                if (code >= 400) throw new HttpStatusException(code, "B 站搜索");
+                return body;
+            } finally {
+                token.detach(conn);
+                try {
+                    conn.disconnect();
+                } catch (Exception ignored) {
+                }
             }
-            int code = conn.getResponseCode();
-            InputStream in = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
-            String body = BiliApi.readAll(in);
-            if (code >= 400) throw new Exception("B 站 HTTP " + code);
-            return body;
         }
 
-        private static String fetchCookie() {
+        private static String fetchCookie(LoadToken token) throws Exception {
+            HttpURLConnection conn = (HttpURLConnection) new URL(
+                    "https://api.bilibili.com/x/frontend/finger/spi").openConnection();
+            token.attach(conn);
             try {
-                HttpURLConnection conn = (HttpURLConnection) new URL(
-                        "https://api.bilibili.com/x/frontend/finger/spi").openConnection();
                 conn.setConnectTimeout(4000);
                 conn.setReadTimeout(6000);
                 conn.setRequestProperty("User-Agent",
@@ -2429,7 +2893,14 @@ public class MainActivity extends ComponentActivity {
                 if (data != null) {
                     return "buvid3=" + data.optString("b_3") + "; buvid4=" + data.optString("b_4");
                 }
-            } catch (Exception ignored) { }
+            } catch (Exception ignored) {
+            } finally {
+                token.detach(conn);
+                try {
+                    conn.disconnect();
+                } catch (Exception ignored) {
+                }
+            }
             return "";
         }
 
@@ -2470,21 +2941,36 @@ public class MainActivity extends ComponentActivity {
     }
 
     static class BiliApi {
-        static Result fetch(String base, String category, boolean blockAi, int cursor) throws Exception {
+        static Result fetch(String base, String category, boolean blockAi, int cursor,
+                            LoadToken token) throws Exception {
             // 把游标真正带给 BFF：之前算出了 offset 却没放进 URL，服务端每次只能返回第一页，
             // 客户端又永远拿不到 hasMore，于是 BFF 模式只能加载 40 条。
             String url = base + "/agg/feed?source=bilibili&limit=40&category=" + category
                     + "&blockAi=" + (blockAi ? "1" : "0")
                     + "&cursor=" + cursor + "&page=" + (cursor / 40 + 1);
             HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
-            conn.setConnectTimeout(8000);
-            conn.setReadTimeout(20000);
-            conn.setRequestProperty("Accept", "application/json");
-            conn.setRequestProperty("User-Agent", "F7Agg/0.1.0");
-            int code = conn.getResponseCode();
-            InputStream in = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
-            String body = readAll(in);
-            if (code >= 400) throw new Exception("HTTP " + code + " " + body);
+            token.attach(conn);
+            try {
+                conn.setConnectTimeout(8000);
+                conn.setReadTimeout(15000);
+                conn.setRequestProperty("Accept", "application/json");
+                conn.setRequestProperty("User-Agent", "F7Agg/0.1.0");
+                int code = conn.getResponseCode();
+                InputStream in = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
+                String body = readAll(in);
+                if (code == 412) throw new Bili412Exception("BFF HTTP 412（风控限流）");
+                if (code >= 400) throw new HttpStatusException(code, "BFF");
+                return parse(body);
+            } finally {
+                token.detach(conn);
+                try {
+                    conn.disconnect();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+
+        private static Result parse(String body) throws Exception {
             JSONObject o = new JSONObject(body);
             Result r = new Result();
             r.total = o.optInt("total");

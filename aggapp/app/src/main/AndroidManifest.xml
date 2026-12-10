@@ -9,10 +9,12 @@
         <package android:name="com.f7goods.fluxtie" />
     </queries>
 
-    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
-    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
-    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
-    <uses-permission android:name="android.permission.ACCESS_MEDIA_LOCATION" />
+    <!--
+      权限收敛（2.12.0）：收藏 / 屏蔽 / 播放进度只写本机 SharedPreferences；
+      「保存封面」走系统 DownloadManager 写公共 Downloads，不需要存储权限；
+      WebView 文件选择走 SAF，也不需要读媒体权限。因此移除
+      READ_MEDIA_IMAGES / READ_MEDIA_VIDEO / READ_EXTERNAL_STORAGE / ACCESS_MEDIA_LOCATION。
+    -->
 
     <application
         tools:replace="android:name,android:icon,android:roundIcon,android:label,android:theme,android:allowBackup,android:supportsRtl,android:usesCleartextTraffic"
