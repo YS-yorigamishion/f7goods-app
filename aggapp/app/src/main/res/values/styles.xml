@@ -10,4 +10,9 @@
         <item name="android:textSize">13sp</item>
         <item name="android:textColor">@color/muted</item>
     </style>
+
+    <style name="SheetAnimation" parent="@android:style/Animation.Dialog">
+        <item name="android:windowEnterAnimation">@anim/sheet_in</item>
+        <item name="android:windowExitAnimation">@anim/sheet_out</item>
+    </style>
 </resources>

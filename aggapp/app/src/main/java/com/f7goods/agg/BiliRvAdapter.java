@@ -1,10 +1,13 @@
 package com.f7goods.agg;
 
 import android.content.Context;
+import android.text.TextUtils;
+import android.view.Gravity;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.ImageView;
+import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -13,10 +16,13 @@ import androidx.recyclerview.widget.DiffUtil;
 import androidx.recyclerview.widget.RecyclerView;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 /**
  * 视频列表：RecyclerView + DiffUtil，增量刷新，不重排、不跳顶。
+ * item 24 起卡片额外渲染作者行（长按屏蔽作者）与标签行（最多 5 个，可展开）。
  */
 class BiliRvAdapter extends RecyclerView.Adapter<BiliRvAdapter.Holder> {
 
@@ -24,11 +30,18 @@ class BiliRvAdapter extends RecyclerView.Adapter<BiliRvAdapter.Holder> {
         void onPlay(MainActivity.Video v);
 
         void onOpen(MainActivity.Video v);
+
+        void onBlockTag(String tag);
+
+        void onBlockAuthor(MainActivity.Video v);
     }
+
+    private static final int TAG_COLLAPSED = 5;
 
     private final Context context;
     private final Callbacks callbacks;
     private final List<MainActivity.Video> items = new ArrayList<>();
+    private final Set<String> expandedIds = new HashSet<>();
 
     BiliRvAdapter(Context context, Callbacks callbacks) {
         this.context = context;
@@ -58,7 +71,8 @@ class BiliRvAdapter extends RecyclerView.Adapter<BiliRvAdapter.Holder> {
             public boolean areContentsTheSame(int o, int n) {
                 MainActivity.Video a = old.get(o);
                 MainActivity.Video b = fresh.get(n);
-                return eq(a.title, b.title) && eq(a.metaKey(), b.metaKey());
+                return eq(a.title, b.title) && eq(a.metaKey(), b.metaKey())
+                        && eq(a.tags, b.tags);
             }
         });
         items.clear();
@@ -82,14 +96,25 @@ class BiliRvAdapter extends RecyclerView.Adapter<BiliRvAdapter.Holder> {
         MainActivity.Video v = items.get(position);
         holder.title.setText(v.title);
 
-        StringBuilder sb = new StringBuilder();
-        if (v.author != null && !v.author.isEmpty()) sb.append(v.author);
-        String date = formatDate(v.publishedAt);
-        if (!date.isEmpty()) {
-            if (sb.length() > 0) sb.append(" · ");
-            sb.append(date);
+        // 作者行：缺失时整行隐藏，长按屏蔽作者（mid + 名字）
+        if (v.author != null && !v.author.trim().isEmpty()) {
+            holder.author.setVisibility(View.VISIBLE);
+            holder.author.setText("UP · " + v.author);
+            holder.author.setOnLongClickListener(x -> {
+                callbacks.onBlockAuthor(v);
+                return true;
+            });
+        } else {
+            holder.author.setVisibility(View.GONE);
+            holder.author.setOnLongClickListener(null);
         }
-        holder.meta.setText(sb.toString());
+
+        // 作者已单独成行，meta 只留发布时间
+        String date = formatDate(v.publishedAt);
+        holder.meta.setText(date);
+        holder.meta.setVisibility(date.isEmpty() ? View.GONE : View.VISIBLE);
+
+        bindTags(holder, v);
 
         if (v.duration != null && !v.duration.isEmpty()) {
             holder.duration.setText(v.duration);
@@ -125,6 +150,66 @@ class BiliRvAdapter extends RecyclerView.Adapter<BiliRvAdapter.Holder> {
         });
     }
 
+    /** 标签行：无标签隐藏；≤5 个直接显示；超过 5 个可展开/收起。 */
+    private void bindTags(Holder holder, MainActivity.Video v) {
+        String[] tags = BlockRules.splitTags(v.tags);
+        holder.tagFlow.removeAllViews();
+        if (tags.length == 0) {
+            holder.tagFlow.setVisibility(View.GONE);
+            return;
+        }
+        holder.tagFlow.setVisibility(View.VISIBLE);
+        final String id = v.id;
+        boolean expanded = expandedIds.contains(id);
+        int shown = expanded ? tags.length : Math.min(TAG_COLLAPSED, tags.length);
+        for (int i = 0; i < shown; i++) {
+            final String tag = tags[i];
+            holder.tagFlow.addView(makeTagChip(tag, false, x -> {
+                callbacks.onBlockTag(tag);
+                return true;
+            }, null));
+        }
+        if (tags.length > TAG_COLLAPSED) {
+            String label = expanded ? "收起" : "展开 " + (tags.length - TAG_COLLAPSED);
+            holder.tagFlow.addView(makeTagChip(label, true, null, () -> {
+                if (expandedIds.contains(id)) {
+                    expandedIds.remove(id);
+                } else {
+                    expandedIds.add(id);
+                }
+                int pos = holder.getBindingAdapterPosition();
+                if (pos != RecyclerView.NO_POSITION) notifyItemChanged(pos);
+            }));
+        }
+    }
+
+    private TextView makeTagChip(String text, boolean toggle,
+                                 View.OnLongClickListener onLongClick, Runnable onToggle) {
+        TextView chip = new TextView(context);
+        chip.setText(text);
+        chip.setTextSize(10f);
+        chip.setSingleLine(true);
+        chip.setEllipsize(TextUtils.TruncateAt.END);
+        chip.setMaxWidth((int) (160 * context.getResources().getDisplayMetrics().density));
+        chip.setGravity(Gravity.CENTER);
+        chip.setPadding(dp(7), dp(2), dp(7), dp(2));
+        chip.setBackgroundResource(R.drawable.chip_bg);
+        if (toggle) {
+            chip.setTextColor(context.getColor(R.color.accent));
+            chip.setOnClickListener(x -> {
+                if (onToggle != null) onToggle.run();
+            });
+        } else {
+            chip.setTextColor(context.getColor(R.color.muted));
+            chip.setOnLongClickListener(onLongClick);
+        }
+        return chip;
+    }
+
+    private int dp(int value) {
+        return Math.round(value * context.getResources().getDisplayMetrics().density);
+    }
+
     @Override
     public int getItemCount() {
         return items.size();
@@ -153,7 +238,9 @@ class BiliRvAdapter extends RecyclerView.Adapter<BiliRvAdapter.Holder> {
 
     static class Holder extends RecyclerView.ViewHolder {
         final TextView title;
+        final TextView author;
         final TextView meta;
+        final TagFlowLayout tagFlow;
         final TextView category;
         final TextView play;
         final TextView duration;
@@ -163,7 +250,9 @@ class BiliRvAdapter extends RecyclerView.Adapter<BiliRvAdapter.Holder> {
         Holder(View itemView) {
             super(itemView);
             title = itemView.findViewById(R.id.title);
+            author = itemView.findViewById(R.id.author);
             meta = itemView.findViewById(R.id.meta);
+            tagFlow = itemView.findViewById(R.id.tagFlow);
             category = itemView.findViewById(R.id.category);
             play = itemView.findViewById(R.id.play);
             duration = itemView.findViewById(R.id.duration);

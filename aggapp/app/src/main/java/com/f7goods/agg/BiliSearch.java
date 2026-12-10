@@ -120,10 +120,8 @@ final class BiliSearch {
                 }
                 if (!fresh) continue;
                 if (!MainActivity.isRelevantVideo(v)) continue;
-                if (blockAi && isAiVideo(v)) {
-                    aiDropped++;
-                    continue;
-                }
+                // AI 过滤交给客户端 BlockRules 统一处理：这里保留完整列表，
+                // 「查看已屏蔽」才能列出 AI 命中的条目和原因。
                 if (!"all".equals(category) && !category.equals(v.category)) continue;
                 pool.add(v);
             }
@@ -148,6 +146,7 @@ final class BiliSearch {
             v.id = item.optString("bvid");
             v.title = clean(item.optString("title"));
             v.author = item.optString("author");
+            v.mid = item.optString("mid");
             v.cover = fixUrl(item.optString("pic"));
             Object tagObj = item.opt("tag");
             if (tagObj instanceof JSONArray) {
@@ -211,18 +210,6 @@ final class BiliSearch {
             if (blob.contains(w)) return "game";
         }
         return "other";
-    }
-
-    private static boolean isAiVideo(MainActivity.Video v) {
-        String titleTags = ((v.title == null ? "" : v.title) + " " + (v.tags == null ? "" : v.tags))
-                .toLowerCase(Locale.ROOT);
-        String full = titleTags + " " + (v.typename == null ? "" : v.typename);
-        if (full.contains("ai绘画") || full.contains("ai画") || full.contains("ai生成")
-                || full.contains("ai翻唱") || full.contains("ai视频") || full.contains("ai作画")
-                || full.contains("ai配音") || full.contains("ai cover") || full.contains("suno")) {
-            return true;
-        }
-        return java.util.regex.Pattern.compile("(^|[^a-z])ai([^a-z]|$)").matcher(titleTags).find();
     }
 
     // ================= 搜索 =================
