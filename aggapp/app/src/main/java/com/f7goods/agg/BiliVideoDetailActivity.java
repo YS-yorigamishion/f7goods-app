@@ -106,6 +106,7 @@ public class BiliVideoDetailActivity extends ComponentActivity {
     private LinearLayout commentsBox;
     private TextView commentsStatus;
     private TextView loadMoreView;
+    private LinearLayout detailErrorBox;
     private EditText input;
     private TextView sendBtn;
 
@@ -293,6 +294,15 @@ public class BiliVideoDetailActivity extends ComponentActivity {
 
         body.addView(playerBox, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, playerHeight()));
+
+        // 统一错误视图：详情 / 起播失败时显示一句话 + 原因 + 重试 + 可折叠诊断信息
+        detailErrorBox = new LinearLayout(this);
+        detailErrorBox.setOrientation(LinearLayout.VERTICAL);
+        detailErrorBox.setVisibility(View.GONE);
+        LinearLayout.LayoutParams detailErrorLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        detailErrorLp.setMargins(dp(16), dp(10), dp(16), 0);
+        body.addView(detailErrorBox, detailErrorLp);
 
         titleView = new TextView(this);
         titleView.setText(preTitle == null ? "" : preTitle);
@@ -606,7 +616,9 @@ public class BiliVideoDetailActivity extends ComponentActivity {
                 runOnUiThread(() -> Toast.makeText(this, "已开始下载封面",
                         Toast.LENGTH_SHORT).show());
             } catch (Exception e) {
-                runOnUiThread(() -> Toast.makeText(this, "保存失败：" + e.getMessage(),
+                HumanError error = HumanError.from(e, null);
+                runOnUiThread(() -> Toast.makeText(this,
+                        "保存失败：" + error.title + "，" + error.reason,
                         Toast.LENGTH_LONG).show());
             }
         }, "bili-cover").start();
@@ -1405,10 +1417,22 @@ public class BiliVideoDetailActivity extends ComponentActivity {
         }
     }
 
+    private void showDetailError(HumanError error, Runnable retry) {
+        if (detailErrorBox == null) return;
+        detailErrorBox.removeAllViews();
+        detailErrorBox.addView(error.buildView(this, retry));
+        detailErrorBox.setVisibility(View.VISIBLE);
+    }
+
+    private void hideDetailError() {
+        if (detailErrorBox == null) return;
+        detailErrorBox.removeAllViews();
+        detailErrorBox.setVisibility(View.GONE);
+    }
+
     private void loadDetail() {
         new Thread(() -> {
-            try {
-                JSONObject view = getJson(
+            try {                JSONObject view = getJson(
                         "https://api.bilibili.com/x/web-interface/view?bvid=" + bvid);
                 if (view.optInt("code") != 0) {
                     throw new Exception("view " + view.optInt("code"));
@@ -1432,6 +1456,7 @@ public class BiliVideoDetailActivity extends ComponentActivity {
                 final long duration = data.optLong("duration");
 
                 runOnUiThread(() -> {
+                    hideDetailError();
                     videoTitle = title;
                     titleView.setText(title);
                     metaView.setText(buildMeta(ownerName, play, pubdate, duration));
@@ -1479,8 +1504,10 @@ public class BiliVideoDetailActivity extends ComponentActivity {
                 });
             } catch (final Exception e) {
                 runOnUiThread(() -> {
-                    commentsStatus.setText("加载失败：" + e.getMessage());
+                    HumanError error = HumanError.from(e, "https://api.bilibili.com");
+                    commentsStatus.setText(error.title + " · " + error.reason);
                     descView.setText("简介加载失败");
+                    showDetailError(error, this::loadDetail);
                 });
             }
         }, "bili-detail").start();
@@ -1616,8 +1643,11 @@ public class BiliVideoDetailActivity extends ComponentActivity {
         player.addListener(new Player.Listener() {
             @Override
             public void onPlayerError(PlaybackException error) {
+                HumanError human = HumanError.playback(
+                        error == null ? null : error.getErrorCodeName());
+                showDetailError(human, BiliVideoDetailActivity.this::loadDetail);
                 Toast.makeText(BiliVideoDetailActivity.this,
-                        "播放失败：" + error.getErrorCodeName(), Toast.LENGTH_LONG).show();
+                        "播放失败，可重试或改用网页播放", Toast.LENGTH_LONG).show();
             }
 
             @Override
@@ -1807,7 +1837,8 @@ public class BiliVideoDetailActivity extends ComponentActivity {
             } catch (final Exception e) {
                 runOnUiThread(() -> {
                     loadingComments = false;
-                    commentsStatus.setText("评论加载失败：" + e.getMessage());
+                    HumanError error = HumanError.from(e, "https://api.bilibili.com");
+                    commentsStatus.setText(error.title + " · " + error.reason);
                     loadMoreView.setText("重试");
                     loadMoreView.setVisibility(View.VISIBLE);
                 });

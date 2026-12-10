@@ -31,6 +31,9 @@ import android.view.WindowManager;
 import android.webkit.CookieManager;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -206,9 +209,27 @@ public class MainActivity extends ComponentActivity {
             tabs[i].setOnClickListener(v -> showTab(index));
         }
         showTab(getPrefs().getInt("last_tab", 0));
+        // 冷启动静默检查更新：24 小时内最多一次，失败不打扰（手动入口在「我的 → 关于」）
+        UpdateChecker.maybeCheckOnStartup(this);
+    }
+
+    @Override
+    protected void onDestroy() {
+        cancelLoad("destroy");
+        loadHandler.removeCallbacksAndMessages(null);
+        if (detailWeb != null) {
+            HumanError.clearWebError(detailWeb);
+            detailWeb.destroy();
+            detailWeb = null;
+        }
+        super.onDestroy();
     }
 
     private void showTab(int index) {
+        // 切走视频页时取消在飞请求，避免迟到结果和后台重试继续占网络
+        if (index != 2 && loadState == LoadState.LOADING) {
+            cancelLoad("switch_tab");
+        }
         getPrefs().edit().putInt("last_tab", index).apply();
         closeOverlay();
         tab = index;
@@ -304,6 +325,28 @@ public class MainActivity extends ComponentActivity {
         CookieManager.getInstance().setAcceptThirdPartyCookies(web, true);
         web.setBackgroundColor(getColor(R.color.paper));
         web.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                HumanError.clearWebError(view);
+            }
+
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest request,
+                                        WebResourceError error) {
+                if (request == null || !request.isForMainFrame()) return;
+                HumanError.loadWebError(view, error == null ? null
+                        : String.valueOf(error.getDescription()));
+            }
+
+            @Override
+            public void onReceivedHttpError(WebView view, WebResourceRequest request,
+                                            WebResourceResponse response) {
+                if (request == null || !request.isForMainFrame() || response == null) return;
+                if (response.getStatusCode() >= 400) {
+                    HumanError.httpWebError(view, response.getStatusCode());
+                }
+            }
+
             @Override
             public void onPageFinished(WebView view, String url) {
                 // 每次加载完成都注入：站内跳转、回退、刷新后都把站点快捷导航搬到顶部
@@ -1064,14 +1107,8 @@ public class MainActivity extends ComponentActivity {
         title.setTextColor(getColor(R.color.ink));
         root.addView(title);
 
+        addMineSection(root, "内容");
         addMineRow(root, "收藏夹", () -> openFavorites());
-        addMineRow(root, "屏蔽管理", () -> showBlockSettings());
-        addMineRow(root, "贴吧设置", () -> {
-            showTab(4);
-            Intent intent = new Intent();
-            intent.setClassName(this, "com.huanchengfly.tieba.post.SettingsActivity");
-            startActivity(intent);
-        });
         addMineRow(root, "B 站账号", () -> {
             if (BiliAuth.isLoggedIn(this)) {
                 String name = BiliAuth.userName(this);
@@ -1088,19 +1125,44 @@ public class MainActivity extends ComponentActivity {
                 startActivity(new Intent(this, BiliLoginActivity.class));
             }
         });
-        addMineRow(root, "崩溃日志", () -> showCrashLog());
-        // BFF 地址不再是普通设置项：解锁开发者选项后才出现（连点「关于」里的版本号 7 次）
-        if (sp.getBoolean("devUnlocked", false)) {
-            addMineRow(root, "开发者选项", () -> showDevOptions());
-        }
+
+        addMineSection(root, "屏蔽");
+        addMineRow(root, "屏蔽管理", () -> showBlockSettings());
+
+        addMineSection(root, "通用");
+        addMineRow(root, "贴吧设置", () -> {
+            showTab(4);
+            Intent intent = new Intent();
+            intent.setClassName(this, "com.huanchengfly.tieba.post.SettingsActivity");
+            startActivity(intent);
+        });
         addMineRow(root, "清除缓存与 Cookie", () -> {
             if (webF7 != null) webF7.clearCache(true);
             if (webWiki != null) webWiki.clearCache(true);
             CookieManager.getInstance().removeAllCookies(null);
             Toast.makeText(this, "已清除", Toast.LENGTH_SHORT).show();
         });
-        addMineRow(root, "关于", () -> showAbout());
+        addMineRow(root, "崩溃日志", () -> showCrashLog());
+        // BFF 地址不再是普通设置项：解锁开发者选项后才出现（连点「关于」里的版本号 7 次）
+        if (sp.getBoolean("devUnlocked", false)) {
+            addMineRow(root, "开发者选项", () -> showDevOptions());
+        }
+
+        addMineSection(root, "关于");
+        addMineRow(root, "检查更新", () -> UpdateChecker.check(this, true));
+        addMineRow(root, "隐私说明", () -> AboutPage.showPrivacy(this));
+        addMineRow(root, "开源许可", () -> AboutPage.showLicenses(this));
+        addMineRow(root, "版本 " + AboutPage.versionText(this), () -> showAbout());
         return sv;
+    }
+
+    private void addMineSection(LinearLayout parent, String title) {
+        TextView label = new TextView(this);
+        label.setText(title);
+        label.setTextSize(11f);
+        label.setTextColor(getColor(R.color.muted));
+        label.setPadding(dp(6), dp(18), dp(6), dp(0));
+        parent.addView(label);
     }
 
     private String getAppVersionName() {
@@ -1114,34 +1176,12 @@ public class MainActivity extends ComponentActivity {
     // ================= About / developer options =================
 
     /**
-     * 关于页：只放版本与说明，不再出现 BFF 字样。
+     * 关于页：版本、构建时间、数据来源、隐私说明、开源许可、检查更新。
      * 版本号连点 7 次解锁「开发者选项」（与 Android 系统「关于手机」的解锁方式一致），
      * 聚合服务地址（BFF）只出现在开发者选项里，普通用户看不到。
      */
     private void showAbout() {
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(20), dp(4), dp(20), dp(4));
-
-        TextView version = new TextView(this);
-        version.setText("v" + getAppVersionName());
-        version.setTextSize(15f);
-        version.setTextColor(getColor(R.color.accent));
-        version.setPadding(0, dp(8), 0, dp(10));
-        version.setOnClickListener(v -> onVersionTap());
-        box.addView(version);
-
-        TextView desc = new TextView(this);
-        desc.setText("周边 / Wiki 使用网页直连；视频页默认直连 B 站，按发布时间倒序加载。");
-        desc.setTextSize(13f);
-        desc.setTextColor(getColor(R.color.ink));
-        box.addView(desc);
-
-        new AlertDialog.Builder(this)
-                .setTitle("关于 f7goods 聚合")
-                .setView(box)
-                .setPositiveButton("好", null)
-                .show();
+        AboutPage.show(this, this::onVersionTap);
     }
 
     private void onVersionTap() {
@@ -2050,6 +2090,28 @@ public class MainActivity extends ComponentActivity {
         tiebaWeb.setBackgroundColor(getColor(R.color.paper));
         tiebaWeb.setWebViewClient(new WebViewClient() {
             @Override
+            public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                HumanError.clearWebError(view);
+            }
+
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest request,
+                                        WebResourceError error) {
+                if (request == null || !request.isForMainFrame()) return;
+                HumanError.loadWebError(view, error == null ? null
+                        : String.valueOf(error.getDescription()));
+            }
+
+            @Override
+            public void onReceivedHttpError(WebView view, WebResourceRequest request,
+                                            WebResourceResponse response) {
+                if (request == null || !request.isForMainFrame() || response == null) return;
+                if (response.getStatusCode() >= 400) {
+                    HumanError.httpWebError(view, response.getStatusCode());
+                }
+            }
+
+            @Override
             public void onPageFinished(WebView view, String url) {
                 view.postDelayed(() -> extractTieba(0), 1200);
             }
@@ -2271,6 +2333,28 @@ public class MainActivity extends ComponentActivity {
         s.setUserAgentString(s.getUserAgentString() + " F7Agg/0.1.0");
         detailWeb.setBackgroundColor(getColor(R.color.paper));
         detailWeb.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                HumanError.clearWebError(view);
+            }
+
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest request,
+                                        WebResourceError error) {
+                if (request == null || !request.isForMainFrame()) return;
+                HumanError.loadWebError(view, error == null ? null
+                        : String.valueOf(error.getDescription()));
+            }
+
+            @Override
+            public void onReceivedHttpError(WebView view, WebResourceRequest request,
+                                            WebResourceResponse response) {
+                if (request == null || !request.isForMainFrame() || response == null) return;
+                if (response.getStatusCode() >= 400) {
+                    HumanError.httpWebError(view, response.getStatusCode());
+                }
+            }
+
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, android.webkit.WebResourceRequest request) {
                 return openExternalIfNeeded(request.getUrl());
