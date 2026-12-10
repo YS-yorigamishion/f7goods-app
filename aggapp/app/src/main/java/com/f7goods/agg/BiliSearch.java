@@ -70,6 +70,17 @@ final class BiliSearch {
     static void setLoginCookie(String cookie) {
         LOGIN_COOKIE = (cookie == null || cookie.trim().isEmpty()) ? null : cookie;
     }
+
+    /** wbi 兜底限流：5 分钟内最多 1 次（item 36 修复，避免 direct 抖动被放大成 wbi 请求） */
+    private static final long WBI_FALLBACK_MIN_INTERVAL_MS = 5L * 60L * 1000L;
+    private static long lastWbiFallbackAt = 0L;
+
+    static synchronized boolean tryAcquireWbiFallback() {
+        long now = System.currentTimeMillis();
+        if (now - lastWbiFallbackAt < WBI_FALLBACK_MIN_INTERVAL_MS) return false;
+        lastWbiFallbackAt = now;
+        return true;
+    }
     private static final Set<String> EMITTED = Collections.synchronizedSet(new HashSet<>());
 
     private BiliSearch() {
