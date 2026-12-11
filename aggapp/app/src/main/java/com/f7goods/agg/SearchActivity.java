@@ -381,9 +381,20 @@ public class SearchActivity extends ComponentActivity {
                 "在 Wiki 搜索「" + q + "」",
                 "https://f7d.huijiwiki.com/index.php?title=%E7%89%B9%E6%AE%8A:%E6%90%9C%E7%B4%A2"
                         + "&search=" + encoded + "&fulltext=1"));
-        sourceBox.addView(sourceRow("贴吧", "永远的7日之都吧",
+        // 只有贴吧行走原生入口（周边 / Wiki 行由另一条线改成直达主界面页签，这里不动）
+        sourceBox.addView(tiebaSourceRow("贴吧", "永远的7日之都吧",
                 "在贴吧搜索「" + q + "」",
                 "https://tieba.baidu.com/f/search/res?ie=utf-8&qw=" + encoded));
+    }
+
+    /** 贴吧来源行：优先切到主界面贴吧 tab 的原生搜索，原生入口不可用时退回网页版。 */
+    private View tiebaSourceRow(String label, String site, String desc, final String url) {
+        View row = sourceRow(label, site, desc, url);
+        row.setOnClickListener(v -> {
+            if (MainActivity.openTiebaSearchFrom(this, q())) return;
+            WebSearchActivity.start(this, label, q(), url);
+        });
+        return row;
     }
 
     private View sourceRow(String label, String site, String desc, final String url) {

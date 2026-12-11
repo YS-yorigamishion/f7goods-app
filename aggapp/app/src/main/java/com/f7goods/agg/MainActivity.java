@@ -7,6 +7,7 @@ import androidx.activity.result.contract.ActivityResultContracts;
 import dagger.hilt.android.AndroidEntryPoint;
 import android.app.AlertDialog;
 import android.app.Dialog;
+import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -69,6 +70,7 @@ import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
+import java.lang.ref.WeakReference;
 import java.net.HttpURLConnection;
 import java.net.URLEncoder;
 import java.net.URL;
@@ -109,6 +111,14 @@ public class MainActivity extends ComponentActivity {
 
     /** 贴吧原生 tab 的宿主 View：与周边 / Wiki 一样只建一次、之后复用（见 createTiebaView） */
     private View tiebaView;
+    /** 最近一个存活的 MainActivity：全局搜索页跳原生贴吧搜索时用它切 tab、透传关键词 */
+    private static WeakReference<MainActivity> INSTANCE = new WeakReference<>(null);
+    /** 待交付给内嵌贴吧搜索的关键词；composition 是异步起来的，跨帧重试期间先留在这里 */
+    private String pendingTiebaSearch;
+    private int tiebaSearchAttempt;
+    /** 约 2s 的交付窗口：首次切到贴吧 tab 时要等 ComposeView 建好并挂上窗口 */
+    private static final int TIEBA_SEARCH_MAX_ATTEMPTS = 40;
+    private static final long TIEBA_SEARCH_RETRY_MS = 50L;
     private WebView tiebaWeb;
     private ListView tiebaList;
     private final List<Video> tiebaThreads = new ArrayList<>();
@@ -205,6 +215,7 @@ public class MainActivity extends ComponentActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        INSTANCE = new WeakReference<>(this);
         setContentView(R.layout.activity_main);
         sp = getSharedPreferences("agg", MODE_PRIVATE);
         blockRules = new BlockRules(sp);
@@ -288,6 +299,9 @@ public class MainActivity extends ComponentActivity {
     protected void onDestroy() {
         cancelLoad("destroy");
         loadHandler.removeCallbacksAndMessages(null);
+        if (content != null) content.removeCallbacks(tiebaSearchTick);
+        pendingTiebaSearch = null;
+        if (INSTANCE.get() == this) INSTANCE.clear();
         if (detailWeb != null) {
             HumanError.clearWebError(detailWeb);
             detailWeb.destroy();
@@ -304,6 +318,11 @@ public class MainActivity extends ComponentActivity {
             } else if (loadState == LoadState.BACKOFF) {
                 stopBackoff();
             }
+        }
+        // 切离贴吧时放弃还没交付的带词搜索，避免回到贴吧时突然弹搜索页
+        if (index != 3 && pendingTiebaSearch != null) {
+            pendingTiebaSearch = null;
+            content.removeCallbacks(tiebaSearchTick);
         }
         getPrefs().edit().putInt("last_tab", index).apply();
         closeOverlay();
@@ -359,6 +378,76 @@ public class MainActivity extends ComponentActivity {
      */
     private View createTiebaView() {
         return com.huanchengfly.tieba.post.EmbeddedForumHostKt.createEmbeddedForumView(this);
+    }
+
+    // ================= 全局搜索 → 贴吧原生搜索（item 54 第二阶段） =================
+
+    /**
+     * 全局搜索页点「贴吧」结果行：带关键词切到主界面贴吧 tab，交给内嵌 FluxTie 的原生搜索。
+     *
+     * <p>只有主界面还活着才走原生入口；返回 false 表示调用方应该退回网页版搜索
+     * （{@link WebSearchActivity}），不做白屏兜底。</p>
+     */
+    static boolean openTiebaSearchFrom(Activity from, String keyword) {
+        MainActivity main = INSTANCE.get();
+        if (main == null || main.isFinishing() || main.isDestroyed()) return false;
+        if (!main.startTiebaSearch(keyword)) return false;
+        // 原生入口已经接住，关掉全局搜索页，用户直接落在主界面的贴吧 tab 上
+        if (from != null && from != main && !from.isFinishing()) from.finish();
+        return true;
+    }
+
+    private boolean startTiebaSearch(String keyword) {
+        String kw = keyword == null ? "" : keyword.trim();
+        if (kw.isEmpty()) return false;
+        pendingTiebaSearch = kw;
+        tiebaSearchAttempt = 0;
+        if (tab != 3) showTab(3);
+        content.removeCallbacks(tiebaSearchTick);
+        content.postDelayed(tiebaSearchTick, TIEBA_SEARCH_RETRY_MS);
+        return true;
+    }
+
+    /**
+     * 内嵌贴吧的 composition 是异步起来的（首次切到贴吧 tab 要等 ComposeView 建好并挂上窗口），
+     * 所以按 50ms 间隔重试：拿到 NavHostController 就把关键词导航过去；超时则退回网页版搜索。
+     */
+    private final Runnable tiebaSearchTick = new Runnable() {
+        @Override
+        public void run() {
+            final String kw = pendingTiebaSearch;
+            if (kw == null) return;
+            if (tab != 3) {
+                pendingTiebaSearch = null;
+                return;
+            }
+            if (openEmbeddedSearchSafe(kw)) {
+                pendingTiebaSearch = null;
+                return;
+            }
+            if (++tiebaSearchAttempt >= TIEBA_SEARCH_MAX_ATTEMPTS) {
+                pendingTiebaSearch = null;
+                openTiebaWebSearch(kw);
+                return;
+            }
+            content.postDelayed(this, TIEBA_SEARCH_RETRY_MS);
+        }
+    };
+
+    private boolean openEmbeddedSearchSafe(String keyword) {
+        try {
+            return com.huanchengfly.tieba.post.EmbeddedForumHostKt.openEmbeddedSearch(keyword);
+        } catch (Throwable t) {
+            // FluxTie 侧已经自己兜底成 false，这里再包一层，避免宿主崩溃
+            Log.e("F7TiebaSearch", "openEmbeddedSearch failed", t);
+            return false;
+        }
+    }
+
+    /** 原生入口不可用时的兜底：仍是全局搜索页用过的那个网页版贴吧搜索。 */
+    private void openTiebaWebSearch(String keyword) {
+        String url = "https://tieba.baidu.com/f/search/res?ie=utf-8&qw=" + Uri.encode(keyword);
+        WebSearchActivity.start(this, "贴吧", keyword, url);
     }
 
     @Override

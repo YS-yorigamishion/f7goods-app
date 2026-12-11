@@ -37,7 +37,8 @@
 - 周边 / Wiki / 贴吧按关键词打开对应站点的搜索页（应用内 WebView）：
   - 周边：`https://f7goods.com/search.html?q=<关键词>`（站点搜索页读取 `q`）
   - Wiki：`https://f7d.huijiwiki.com/index.php?title=特殊:搜索&search=<关键词>&fulltext=1`
-  - 贴吧：`https://tieba.baidu.com/f/search/res?ie=utf-8&qw=<关键词>`
+  - 贴吧：优先切到主界面「贴吧」tab，进入内嵌 FluxTie 的原生搜索（带词）；主界面不可用时退回
+    `https://tieba.baidu.com/f/search/res?ie=utf-8&qw=<关键词>`（应用内 WebView）
 - 搜索历史本地最多 10 条、最近优先、去重，可单条删除/清空
 
 ## 观看历史（2.14.0）
