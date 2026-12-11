@@ -1,5 +1,6 @@
 package com.f7goods.agg;
 
+import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.Intent;
 import android.graphics.Bitmap;
@@ -19,6 +20,7 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import androidx.activity.ComponentActivity;
+import androidx.activity.OnBackPressedCallback;
 
 /**
  * 应用内打开第三方搜索页（周边 / Wiki / 贴吧）。
@@ -56,6 +58,12 @@ public class WebSearchActivity extends ComponentActivity {
         }
         android.util.Log.i("F7SearchUrl", label + " " + homeUrl);
         buildUi(label, query == null ? "" : query);
+        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+            @Override
+            public void handleOnBackPressed() {
+                handleBack();
+            }
+        });
         web.loadUrl(homeUrl);
     }
 
@@ -151,6 +159,7 @@ public class WebSearchActivity extends ComponentActivity {
         setContentView(root);
     }
 
+    @SuppressLint("UnsafeImplicitIntentLaunch")
     private boolean openExternalIfNeeded(Uri uri) {
         if (uri == null) return false;
         String host = uri.getHost() == null ? "" : uri.getHost();
@@ -171,11 +180,6 @@ public class WebSearchActivity extends ComponentActivity {
         } else {
             finish();
         }
-    }
-
-    @Override
-    public void onBackPressed() {
-        handleBack();
     }
 
     @Override

@@ -448,7 +448,7 @@ public class SearchActivity extends ComponentActivity {
     }
 
     private View videoRow(MainActivity.Video v) {
-        View row = getLayoutInflater().inflate(R.layout.item_bili, null);
+        View row = getLayoutInflater().inflate(R.layout.item_bili, videoBox, false);
         TextView title = row.findViewById(R.id.title);
         TextView author = row.findViewById(R.id.author);
         TextView meta = row.findViewById(R.id.meta);
