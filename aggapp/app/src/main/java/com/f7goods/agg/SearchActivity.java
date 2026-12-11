@@ -520,8 +520,8 @@ public class SearchActivity extends ComponentActivity {
         }
 
         final String q = keyword;
-        if (Log.isLoggable(LOG_TAG, Log.INFO)) {
-            Log.i(LOG_TAG, "request page=" + targetPage + " append=" + append);
+        if (Log.isLoggable(LOG_TAG, Log.DEBUG)) {
+            Log.d(LOG_TAG, "request page=" + targetPage + " append=" + append);
         }
         new Thread(() -> {
             try {
@@ -558,8 +558,8 @@ public class SearchActivity extends ComponentActivity {
         }
         page = targetPage;
         hasMore = result.hasMore;
-        if (Log.isLoggable(LOG_TAG, Log.INFO)) {
-            Log.i(LOG_TAG, "loaded page=" + targetPage
+        if (Log.isLoggable(LOG_TAG, Log.DEBUG)) {
+            Log.d(LOG_TAG, "loaded page=" + targetPage
                     + " raw=" + result.rawCount
                     + " matched=" + result.items.size()
                     + " accumulated=" + fetched.size()

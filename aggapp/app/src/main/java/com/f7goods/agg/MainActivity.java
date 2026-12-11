@@ -375,25 +375,29 @@ public class MainActivity extends ComponentActivity {
         int target = intent.getIntExtra(EXTRA_OPEN_TAB, -1);
         if (target != 0 && target != 1) return false;
         String extraUrl = intent.getStringExtra(EXTRA_OPEN_URL);
-        // 只接受 http(s)，避免外部显式 Intent 通过 javascript: 注入 WebView
-        String url = isWebUrl(extraUrl) ? extraUrl.trim() : null;
+        // 按目标页签做域名白名单：周边只认 f7goods.com、Wiki 只认 huijiwiki.com。
+        // 不匹配 / 解析失败 / 非 http(s) / 为空时作废本次 URL 并回退到对应首页，
+        // 避免外部显式 Intent 把 App 内 WebView 带到任意站点（钓鱼 / 诱导点击）。
+        String url = isAllowedUrlForTab(extraUrl, target)
+                ? extraUrl.trim()
+                : (target == 0 ? HOME_F7 : HOME_WIKI);
         boolean created = false;
         WebView web;
         if (target == 0) {
             if (webF7 == null) {
-                webF7 = buildWebView(url != null ? url : HOME_F7);
+                webF7 = buildWebView(url);
                 created = true;
             }
             web = webF7;
         } else {
             if (webWiki == null) {
-                webWiki = buildWebView(url != null ? url : HOME_WIKI);
+                webWiki = buildWebView(url);
                 created = true;
             }
             web = webWiki;
         }
         // 新建时 buildWebView 已加载 url；已有 WebView 才需要再 loadUrl
-        if (!created && url != null && web != null) web.loadUrl(url);
+        if (!created && web != null) web.loadUrl(url);
         showTab(target);
         return true;
     }
@@ -402,6 +406,34 @@ public class MainActivity extends ComponentActivity {
         if (url == null) return false;
         String lower = url.trim().toLowerCase(Locale.ROOT);
         return lower.startsWith("https://") || lower.startsWith("http://");
+    }
+
+    /**
+     * 目标页签的 URL 白名单：只接受目标站点的 http(s) 地址。
+     * tab 0（周边）限定 f7goods.com 及其子域；tab 1（Wiki）限定 huijiwiki.com 及其子域。
+     * host 统一小写、去掉端口后比较（{@code Uri#getHost()} 一般已排除端口，这里兜底）；
+     * 其它页签、空值、无法解析的 URL 一律返回 false。
+     */
+    static boolean isAllowedUrlForTab(String url, int tab) {
+        if (!isWebUrl(url)) return false;
+        String host;
+        try {
+            host = Uri.parse(url.trim()).getHost();
+        } catch (Exception e) {
+            return false;
+        }
+        if (host == null) return false;
+        host = host.toLowerCase(Locale.ROOT);
+        int colon = host.indexOf(':');
+        if (colon >= 0) host = host.substring(0, colon);
+        if (host.isEmpty()) return false;
+        if (tab == 0) {
+            return host.equals("f7goods.com") || host.endsWith(".f7goods.com");
+        }
+        if (tab == 1) {
+            return host.equals("huijiwiki.com") || host.endsWith(".huijiwiki.com");
+        }
+        return false;
     }
 
     /** 底栏纸色、选中朱印与文字色：代码取色，切换深浅色后立即生效。 */
