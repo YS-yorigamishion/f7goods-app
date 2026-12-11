@@ -1,15 +1,14 @@
 package com.f7goods.agg;
 
 import android.content.Context;
+import android.graphics.Typeface;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.ImageView;
-import android.widget.LinearLayout;
 import android.widget.TextView;
-import android.widget.Toast;
 
 import androidx.annotation.NonNull;
 import androidx.recyclerview.widget.DiffUtil;
@@ -22,7 +21,9 @@ import java.util.Set;
 
 /**
  * 视频列表：RecyclerView + DiffUtil，增量刷新，不重排、不跳顶。
- * item 24 起卡片额外渲染作者行（长按屏蔽作者）与标签行（最多 5 个，可展开）。
+ *
+ * <p>和纸册页条目：封面 88、标题 15sp 两行、作者单独一行、日期 / 分类 / 播放量并成一行，
+ * 标签先显示 5 个其余收进「展开 N」，右上「⋯」取代 ☆。收藏后封面左上盖一枚「藏」印。</p>
  */
 class BiliRvAdapter extends RecyclerView.Adapter<BiliRvAdapter.Holder> {
 
@@ -35,7 +36,7 @@ class BiliRvAdapter extends RecyclerView.Adapter<BiliRvAdapter.Holder> {
 
         void onBlockAuthor(MainActivity.Video v);
 
-        /** 卡片右上「⋯」：打开底部操作菜单，position 用于收藏后刷新星标。 */
+        /** 卡片右上「⋯」：打开底部操作菜单，position 用于收藏后刷新标记。 */
         void onMore(MainActivity.Video v, int position);
     }
 
@@ -102,7 +103,7 @@ class BiliRvAdapter extends RecyclerView.Adapter<BiliRvAdapter.Holder> {
         // 作者行：缺失时整行隐藏，长按屏蔽作者（mid + 名字）
         if (v.author != null && !v.author.trim().isEmpty()) {
             holder.author.setVisibility(View.VISIBLE);
-            holder.author.setText("UP · " + v.author);
+            holder.author.setText(Washi.authorLine(context, v.author));
             holder.author.setOnLongClickListener(x -> {
                 callbacks.onBlockAuthor(v);
                 return true;
@@ -112,10 +113,22 @@ class BiliRvAdapter extends RecyclerView.Adapter<BiliRvAdapter.Holder> {
             holder.author.setOnLongClickListener(null);
         }
 
-        // 作者已单独成行，meta 只留发布时间
+        // 日期 / 分类 / 播放量并成一行 11sp，替掉原来整行的分类色块
         String date = formatDate(v.publishedAt);
-        holder.meta.setText(date);
-        holder.meta.setVisibility(date.isEmpty() ? View.GONE : View.VISIBLE);
+        String category = categoryLabel(v.category);
+        String play = formatPlay(v.play);
+        StringBuilder meta = new StringBuilder();
+        if (!date.isEmpty()) meta.append(date);
+        if (!category.isEmpty()) {
+            if (meta.length() > 0) meta.append(" · ");
+            meta.append(category);
+        }
+        if (!play.isEmpty()) {
+            if (meta.length() > 0) meta.append(" · ");
+            meta.append(play);
+        }
+        holder.meta.setText(meta.toString());
+        holder.meta.setVisibility(meta.length() == 0 ? View.GONE : View.VISIBLE);
 
         bindTags(holder, v);
 
@@ -126,25 +139,9 @@ class BiliRvAdapter extends RecyclerView.Adapter<BiliRvAdapter.Holder> {
             holder.duration.setVisibility(View.GONE);
         }
 
-        holder.category.setText(categoryLabel(v.category));
-        if ("fanwork".equals(v.category)) {
-            holder.category.setTextColor(context.getColor(R.color.accent));
-        } else if ("game".equals(v.category)) {
-            holder.category.setTextColor(0xFF3D8B6E);
-        } else {
-            holder.category.setTextColor(context.getColor(R.color.muted));
-        }
-        holder.play.setText(formatPlay(v.play));
-        MainActivity.ImageLoader.load(v.cover, holder.cover);
-
         boolean fav = MainActivity.Prefs.isFavorite(context, v.id);
-        holder.star.setText(fav ? "★" : "☆");
-        holder.star.setOnClickListener(x -> {
-            MainActivity.Prefs.toggleFavorite(context, v);
-            boolean now = MainActivity.Prefs.isFavorite(context, v.id);
-            holder.star.setText(now ? "★" : "☆");
-            Toast.makeText(context, now ? "已收藏" : "已取消收藏", Toast.LENGTH_SHORT).show();
-        });
+        holder.faved.setVisibility(fav ? View.VISIBLE : View.GONE);
+        MainActivity.ImageLoader.load(v.cover, holder.cover);
 
         holder.itemView.setOnClickListener(x -> callbacks.onPlay(v));
         holder.itemView.setOnLongClickListener(x -> {
@@ -195,20 +192,23 @@ class BiliRvAdapter extends RecyclerView.Adapter<BiliRvAdapter.Holder> {
                                  View.OnLongClickListener onLongClick, Runnable onToggle) {
         TextView chip = new TextView(context);
         chip.setText(text);
-        chip.setTextSize(10f);
+        chip.setTextSize(11f);
         chip.setSingleLine(true);
         chip.setEllipsize(TextUtils.TruncateAt.END);
-        chip.setMaxWidth((int) (160 * context.getResources().getDisplayMetrics().density));
+        chip.setMaxWidth((int) (112 * context.getResources().getDisplayMetrics().density));
+        chip.setMinHeight(dp(20));
         chip.setGravity(Gravity.CENTER);
-        chip.setPadding(dp(7), dp(2), dp(7), dp(2));
-        chip.setBackgroundResource(R.drawable.chip_bg);
         if (toggle) {
             chip.setTextColor(context.getColor(R.color.accent));
+            chip.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            chip.setPadding(dp(2), dp(2), dp(2), dp(2));
             chip.setOnClickListener(x -> {
                 if (onToggle != null) onToggle.run();
             });
         } else {
             chip.setTextColor(context.getColor(R.color.muted));
+            chip.setPadding(dp(6), dp(2), dp(6), dp(2));
+            chip.setBackgroundResource(R.drawable.chip_bg);
             chip.setOnLongClickListener(onLongClick);
         }
         return chip;
@@ -249,11 +249,9 @@ class BiliRvAdapter extends RecyclerView.Adapter<BiliRvAdapter.Holder> {
         final TextView author;
         final TextView meta;
         final TagFlowLayout tagFlow;
-        final TextView category;
-        final TextView play;
         final TextView duration;
-        final TextView star;
         final TextView more;
+        final TextView faved;
         final ImageView cover;
 
         Holder(View itemView) {
@@ -262,11 +260,9 @@ class BiliRvAdapter extends RecyclerView.Adapter<BiliRvAdapter.Holder> {
             author = itemView.findViewById(R.id.author);
             meta = itemView.findViewById(R.id.meta);
             tagFlow = itemView.findViewById(R.id.tagFlow);
-            category = itemView.findViewById(R.id.category);
-            play = itemView.findViewById(R.id.play);
             duration = itemView.findViewById(R.id.duration);
-            star = itemView.findViewById(R.id.star);
             more = itemView.findViewById(R.id.cardMore);
+            faved = itemView.findViewById(R.id.faved);
             cover = itemView.findViewById(R.id.cover);
         }
     }

@@ -2,6 +2,7 @@ package com.f7goods.agg;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Intent;
 import android.graphics.Typeface;
 import android.text.TextUtils;
 import android.text.method.LinkMovementMethod;
@@ -43,7 +44,7 @@ final class AboutPage {
         TextView app = new TextView(activity);
         app.setText("f7goods 聚合");
         app.setTextSize(20f);
-        app.setTypeface(Typeface.DEFAULT_BOLD);
+        Washi.serif(app, true);
         app.setTextColor(activity.getColor(R.color.ink));
         box.addView(app);
 
@@ -80,6 +81,14 @@ final class AboutPage {
         actions.setPadding(0, dp(activity, 8), 0, 0);
         actions.addView(linkRow(activity, "GNU GPL-3.0 全文", () -> showLicense(activity)));
         actions.addView(linkRow(activity, "检查更新", () -> UpdateChecker.check(activity, true)));
+        // 「崩溃日志」「新手引导」并入关于，我的页只保留四组常用入口
+        actions.addView(linkRow(activity, "最近一次崩溃", () -> {
+            if (activity instanceof MainActivity) {
+                ((MainActivity) activity).showCrashLog();
+            }
+        }));
+        actions.addView(linkRow(activity, "新手引导", () ->
+                activity.startActivity(new Intent(activity, OnboardingActivity.class))));
         box.addView(actions);
 
         TextView footer = new TextView(activity);
@@ -143,7 +152,7 @@ final class AboutPage {
         notice.setMovementMethod(LinkMovementMethod.getInstance());
         box.addView(notice);
 
-        TextView full = linkRow(activity, "查看 GNU GPL-3.0 全文", () -> showLicense(activity));
+        LinearLayout full = linkRow(activity, "查看 GNU GPL-3.0 全文", () -> showLicense(activity));
         full.setPadding(0, dp(activity, 12), 0, 0);
         box.addView(full);
         scroll.addView(box);
@@ -223,18 +232,28 @@ final class AboutPage {
         parent.addView(content);
     }
 
-    private static TextView linkRow(Activity activity, String text, Runnable onClick) {
-        TextView row = new TextView(activity);
-        row.setText(text);
-        row.setTextSize(13f);
-        row.setTextColor(activity.getColor(R.color.accent));
-        row.setPadding(dp(activity, 12), dp(activity, 12), dp(activity, 12), dp(activity, 12));
-        row.setBackgroundResource(R.drawable.card_bg);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(activity, 8);
-        row.setLayoutParams(lp);
+    private static LinearLayout linkRow(Activity activity, String text, Runnable onClick) {
+        LinearLayout row = new LinearLayout(activity);
+        row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setBackgroundResource(R.drawable.row_bottom_line);
+        row.setMinimumHeight(dp(activity, 42));
+        row.setPadding(0, dp(activity, 8), 0, dp(activity, 8));
+
+        TextView label = new TextView(activity);
+        label.setText(text);
+        label.setTextSize(13.5f);
+        label.setTextColor(activity.getColor(R.color.accent));
+        row.addView(label, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView chevron = new TextView(activity);
+        chevron.setText("›");
+        chevron.setTextSize(16f);
+        chevron.setTextColor(activity.getColor(R.color.muted));
+        chevron.setAlpha(0.42f);
+        row.addView(chevron);
+
         row.setOnClickListener(v -> onClick.run());
         return row;
     }

@@ -5,9 +5,16 @@
         <item name="android:statusBarColor">@color/paper</item>
         <item name="android:navigationBarColor">@color/paper</item>
         <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
         <item name="android:colorAccent">@color/accent</item>
-        <item name="android:windowSplashScreenBackground">#F6F2EB</item>
+        <item name="android:colorControlActivated">@color/accent</item>
+        <item name="android:windowSplashScreenBackground">@color/paper</item>
         <item name="android:windowSplashScreenAnimatedIcon">@android:color/transparent</item>
         <item name="android:windowSplashScreenIconBackgroundColor">@android:color/transparent</item>
+        <item name="android:alertDialogTheme">@style/Theme.Agg.Dialog</item>
+    </style>
+
+    <style name="Theme.Agg.Dialog" parent="@android:style/Theme.Material.Light.Dialog.Alert">
+        <item name="android:colorAccent">@color/accent</item>
     </style>
 </resources>

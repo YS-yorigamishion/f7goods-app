@@ -1,9 +1,23 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+  和纸册页 token（2.15.0）：
+  纸作底、墨写字、朱只用来盖章。沿用 2.11.0 的六个色名，只调数值；
+  新增 wash / chip / cover / accent_line 四个派生色，夜间值见 values-night。
+-->
 <resources>
-    <color name="paper">#F6F2EB</color>
-    <color name="card">#FFFCF7</color>
-    <color name="ink">#22201E</color>
-    <color name="muted">#6F665E</color>
-    <color name="line">#E5DDD1</color>
-    <color name="accent">#C4434F</color>
+    <color name="paper">#F4EFE5</color>
+    <color name="card">#FEFCF7</color>
+    <color name="ink">#1E1C1A</color>
+    <color name="muted">#6B6258</color>
+    <color name="line">#E3DACB</color>
+    <color name="accent">#B23A31</color>
+
+    <!-- 朱浅：选中筛选 Chip 的底 -->
+    <color name="wash">#F8E9E3</color>
+    <!-- 标签 Chip 底色 -->
+    <color name="chip">#F0E9DD</color>
+    <!-- 封面加载占位 -->
+    <color name="cover">#ECE4D8</color>
+    <!-- 选中 Chip 的描边：朱 40% -->
+    <color name="accent_line">#66B23A31</color>
 </resources>

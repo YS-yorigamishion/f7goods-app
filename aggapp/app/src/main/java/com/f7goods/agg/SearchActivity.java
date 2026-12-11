@@ -1,6 +1,7 @@
 package com.f7goods.agg;
 
 import android.content.Intent;
+import android.content.res.Configuration;
 import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Bundle;
@@ -23,11 +24,11 @@ import androidx.activity.ComponentActivity;
 import java.util.List;
 
 /**
- * 全局搜索页（2.14.0 item 30）。
+ * 全局搜索页（2.14.0 item 30，2.15.0 换「和纸册页」视觉）。
  *
  * <p>视频结果内联显示，复用 {@link BiliSearch} 的 wbi 搜索能力并支持分页；
  * 周边 / Wiki / 贴吧各自作为独立来源块，点击后带关键词打开对应站点的搜索页（应用内 WebView）。
- * 不做四源混合排序，也不改视频页的 412 状态机与 loadMore 退避逻辑。</p>
+ * 本页只改版式与配色：请求、分页与取消逻辑与 2.14.0 一致。</p>
  */
 public class SearchActivity extends ComponentActivity {
 
@@ -56,6 +57,24 @@ public class SearchActivity extends ComponentActivity {
         showHistoryState();
     }
 
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        Washi.applySystemBars(this);
+        String text = input == null ? "" : input.getText().toString();
+        getWindow().getDecorView().post(() -> {
+            Washi.applySystemBars(this);
+            cancelInFlight();
+            buildUi();
+            if (!keyword.trim().isEmpty()) {
+                input.setText(text);
+                startSearch(keyword);
+            } else {
+                showHistoryState();
+            }
+        });
+    }
+
     // ================= UI =================
 
     private void buildUi() {
@@ -67,16 +86,16 @@ public class SearchActivity extends ComponentActivity {
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setPadding(dp(14), dp(8), dp(8), dp(8));
+        bar.setPadding(dp(16), dp(8), dp(10), dp(8));
 
         input = new EditText(this);
         input.setHint("搜索视频、周边、Wiki、贴吧");
-        input.setTextSize(14f);
+        input.setTextSize(13.5f);
         input.setTextColor(getColor(R.color.ink));
         input.setHintTextColor(getColor(R.color.muted));
         input.setSingleLine(true);
-        input.setBackgroundResource(R.drawable.card_bg);
-        input.setPadding(dp(14), dp(9), dp(14), dp(9));
+        input.setBackgroundResource(R.drawable.search_bg);
+        input.setPadding(dp(12), dp(9), dp(12), dp(9));
         input.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
         input.setOnEditorActionListener((v, actionId, event) -> {
             boolean enter = event != null && event.getAction() == KeyEvent.ACTION_DOWN
@@ -111,7 +130,7 @@ public class SearchActivity extends ComponentActivity {
 
         TextView cancel = new TextView(this);
         cancel.setText("取消");
-        cancel.setTextSize(14f);
+        cancel.setTextSize(13.5f);
         cancel.setTextColor(getColor(R.color.accent));
         cancel.setPadding(dp(12), dp(10), dp(6), dp(10));
         cancel.setOnClickListener(v -> finish());
@@ -123,7 +142,7 @@ public class SearchActivity extends ComponentActivity {
         scroll.setFillViewport(true);
         LinearLayout body = new LinearLayout(this);
         body.setOrientation(LinearLayout.VERTICAL);
-        body.setPadding(dp(16), dp(8), dp(16), dp(24));
+        body.setPadding(dp(16), dp(4), dp(16), dp(24));
         scroll.addView(body);
         root.addView(scroll, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
@@ -139,18 +158,12 @@ public class SearchActivity extends ComponentActivity {
         body.addView(resultBox, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        TextView videoTitle = new TextView(this);
-        videoTitle.setText("视频");
-        videoTitle.setTextSize(15f);
-        videoTitle.setTypeface(Typeface.DEFAULT_BOLD);
-        videoTitle.setTextColor(getColor(R.color.ink));
-        videoTitle.setPadding(0, 0, 0, dp(2));
-        resultBox.addView(videoTitle);
+        resultBox.addView(sectionHeader("视频", null, null, null));
 
         videoStatus = new TextView(this);
         videoStatus.setTextSize(11f);
         videoStatus.setTextColor(getColor(R.color.muted));
-        videoStatus.setPadding(0, dp(2), 0, dp(8));
+        videoStatus.setPadding(0, dp(4), 0, dp(6));
         resultBox.addView(videoStatus);
 
         videoBox = new LinearLayout(this);
@@ -161,6 +174,7 @@ public class SearchActivity extends ComponentActivity {
         videoErrorBox.setOrientation(LinearLayout.VERTICAL);
         videoErrorBox.setPadding(0, 0, 0, dp(10));
         resultBox.addView(videoErrorBox);
+
         loadMore = new TextView(this);
         loadMore.setText("加载更多");
         loadMore.setTextSize(12f);
@@ -174,19 +188,52 @@ public class SearchActivity extends ComponentActivity {
         });
         resultBox.addView(loadMore);
 
-        TextView sourceTitle = new TextView(this);
-        sourceTitle.setText("更多来源");
-        sourceTitle.setTextSize(15f);
-        sourceTitle.setTypeface(Typeface.DEFAULT_BOLD);
-        sourceTitle.setTextColor(getColor(R.color.ink));
-        sourceTitle.setPadding(0, dp(8), 0, dp(6));
-        resultBox.addView(sourceTitle);
+        resultBox.addView(sectionHeader("更多来源", null, null, null));
 
         sourceBox = new LinearLayout(this);
         sourceBox.setOrientation(LinearLayout.VERTICAL);
         resultBox.addView(sourceBox);
 
         setContentView(root);
+    }
+
+    /** 分区标题：2×9 朱色小签 + 12.5sp 衬线；右侧可带动作。 */
+    private View sectionHeader(String title, String count, String action, Runnable onAction) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(8), 0, 0);
+        View tick = new View(this);
+        tick.setBackgroundColor(getColor(R.color.accent));
+        LinearLayout.LayoutParams tickLp = new LinearLayout.LayoutParams(dp(2), dp(9));
+        tickLp.rightMargin = dp(7);
+        row.addView(tick, tickLp);
+        TextView label = new TextView(this);
+        label.setText(title);
+        label.setTextSize(12.5f);
+        Washi.serif(label, true);
+        label.setLetterSpacing(0.05f);
+        label.setTextColor(getColor(R.color.ink));
+        row.addView(label);
+        row.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
+        if (count != null && !count.isEmpty()) {
+            TextView countView = new TextView(this);
+            countView.setText(count);
+            countView.setTextSize(11f);
+            countView.setTextColor(getColor(R.color.muted));
+            countView.setPadding(dp(6), 0, 0, 0);
+            row.addView(countView);
+        }
+        if (action != null) {
+            TextView actionView = new TextView(this);
+            actionView.setText(action);
+            actionView.setTextSize(11.5f);
+            actionView.setTextColor(getColor(R.color.muted));
+            actionView.setPadding(dp(10), dp(4), dp(2), dp(4));
+            if (onAction != null) actionView.setOnClickListener(v -> onAction.run());
+            row.addView(actionView);
+        }
+        return row;
     }
 
     // ================= 历史 =================
@@ -204,12 +251,19 @@ public class SearchActivity extends ComponentActivity {
         LinearLayout head = new LinearLayout(this);
         head.setOrientation(LinearLayout.HORIZONTAL);
         head.setGravity(Gravity.CENTER_VERTICAL);
-        head.setPadding(0, dp(4), 0, dp(8));
+        head.setPadding(0, dp(4), 0, dp(2));
+
+        View tick = new View(this);
+        tick.setBackgroundColor(getColor(R.color.accent));
+        LinearLayout.LayoutParams tickLp = new LinearLayout.LayoutParams(dp(2), dp(9));
+        tickLp.rightMargin = dp(7);
+        head.addView(tick, tickLp);
 
         TextView title = new TextView(this);
         title.setText("搜索历史");
-        title.setTextSize(13f);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextSize(12.5f);
+        Washi.serif(title, true);
+        title.setLetterSpacing(0.05f);
         title.setTextColor(getColor(R.color.ink));
         head.addView(title, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -217,7 +271,7 @@ public class SearchActivity extends ComponentActivity {
         if (!items.isEmpty()) {
             TextView clear = new TextView(this);
             clear.setText("清空");
-            clear.setTextSize(12f);
+            clear.setTextSize(11.5f);
             clear.setTextColor(getColor(R.color.muted));
             clear.setPadding(dp(10), dp(4), dp(2), dp(4));
             clear.setOnClickListener(v -> {
@@ -250,12 +304,12 @@ public class SearchActivity extends ComponentActivity {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setBackgroundResource(R.drawable.card_bg);
-        row.setPadding(dp(14), dp(11), dp(8), dp(11));
+        row.setBackgroundResource(R.drawable.row_bottom_line);
+        row.setPadding(0, 0, 0, 0);
 
         TextView text = new TextView(this);
         text.setText(q);
-        text.setTextSize(14f);
+        text.setTextSize(13.5f);
         text.setTextColor(getColor(R.color.ink));
         text.setSingleLine(true);
         text.setEllipsize(android.text.TextUtils.TruncateAt.END);
@@ -264,10 +318,10 @@ public class SearchActivity extends ComponentActivity {
 
         TextView delete = new TextView(this);
         delete.setText("×");
-        delete.setTextSize(18f);
+        delete.setTextSize(17f);
         delete.setTextColor(getColor(R.color.muted));
         delete.setGravity(Gravity.CENTER);
-        delete.setPadding(dp(12), 0, dp(8), 0);
+        delete.setPadding(dp(12), 0, dp(4), 0);
         delete.setOnClickListener(v -> {
             SearchHistory.remove(this, q);
             rebuildHistory();
@@ -280,10 +334,8 @@ public class SearchActivity extends ComponentActivity {
             startSearch(q);
         });
 
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.bottomMargin = dp(8);
-        row.setLayoutParams(lp);
+        row.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(42)));
         return row;
     }
 
@@ -338,8 +390,8 @@ public class SearchActivity extends ComponentActivity {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setBackgroundResource(R.drawable.card_bg);
-        row.setPadding(dp(14), dp(11), dp(12), dp(11));
+        row.setBackgroundResource(R.drawable.row_bottom_line);
+        row.setPadding(0, dp(10), 0, dp(10));
 
         LinearLayout texts = new LinearLayout(this);
         texts.setOrientation(LinearLayout.VERTICAL);
@@ -347,7 +399,7 @@ public class SearchActivity extends ComponentActivity {
         title.setText(label + " · " + site);
         title.setTextSize(13.5f);
         title.setTextColor(getColor(R.color.ink));
-        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         title.setSingleLine(true);
         title.setEllipsize(android.text.TextUtils.TruncateAt.END);
         texts.addView(title);
@@ -365,17 +417,13 @@ public class SearchActivity extends ComponentActivity {
 
         TextView arrow = new TextView(this);
         arrow.setText("›");
-        arrow.setTextSize(22f);
+        arrow.setTextSize(16f);
         arrow.setTextColor(getColor(R.color.accent));
+        arrow.setAlpha(0.85f);
         arrow.setPadding(dp(8), 0, dp(2), 0);
         row.addView(arrow);
 
         row.setOnClickListener(v -> WebSearchActivity.start(this, label, q(), url));
-
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.bottomMargin = dp(8);
-        row.setLayoutParams(lp);
         return row;
     }
 
@@ -452,54 +500,54 @@ public class SearchActivity extends ComponentActivity {
         TextView title = row.findViewById(R.id.title);
         TextView author = row.findViewById(R.id.author);
         TextView meta = row.findViewById(R.id.meta);
-        TextView category = row.findViewById(R.id.category);
-        TextView play = row.findViewById(R.id.play);
         TextView duration = row.findViewById(R.id.duration);
+        TextView faved = row.findViewById(R.id.faved);
         android.widget.ImageView cover = row.findViewById(R.id.cover);
         View tagFlow = row.findViewById(R.id.tagFlow);
         tagFlow.setVisibility(View.GONE);
         View rightColumn = (View) row.findViewById(R.id.star).getParent();
         rightColumn.setVisibility(View.GONE);
-        row.findViewById(R.id.cardMore).setVisibility(View.GONE);
-        row.findViewById(R.id.star).setVisibility(View.GONE);
 
         title.setText(v.title);
         if (v.author != null && !v.author.trim().isEmpty()) {
             author.setVisibility(View.VISIBLE);
-            author.setText("UP · " + v.author);
+            author.setText(Washi.authorLine(this, v.author));
         } else {
             author.setVisibility(View.GONE);
         }
         String date = formatDate(v.publishedAt);
-        meta.setText(date);
-        meta.setVisibility(date.isEmpty() ? View.GONE : View.VISIBLE);
+        String category = categoryLabel(v.category);
+        String playText = formatPlay(v.play);
+        StringBuilder metaText = new StringBuilder();
+        if (!date.isEmpty()) metaText.append(date);
+        if (!category.isEmpty()) {
+            if (metaText.length() > 0) metaText.append(" · ");
+            metaText.append(category);
+        }
+        if (!playText.isEmpty()) {
+            if (metaText.length() > 0) metaText.append(" · ");
+            metaText.append(playText);
+        }
+        meta.setText(metaText.toString());
+        meta.setVisibility(metaText.length() == 0 ? View.GONE : View.VISIBLE);
         if (v.duration != null && !v.duration.isEmpty()) {
             duration.setText(v.duration);
             duration.setVisibility(View.VISIBLE);
         } else {
             duration.setVisibility(View.GONE);
         }
-        if ("fanwork".equals(v.category)) {
-            category.setText("同人视频");
-            category.setTextColor(getColor(R.color.accent));
-        } else if ("game".equals(v.category)) {
-            category.setText("游戏视频");
-            category.setTextColor(0xFF3D8B6E);
-        } else {
-            category.setText("其他");
-            category.setTextColor(getColor(R.color.muted));
-        }
-        String playText = formatPlay(v.play);
-        play.setText(playText);
-        play.setVisibility(playText.isEmpty() ? View.GONE : View.VISIBLE);
+        faved.setVisibility(MainActivity.Prefs.isFavorite(this, v.id)
+                ? View.VISIBLE : View.GONE);
         MainActivity.ImageLoader.load(v.cover, cover);
 
         row.setOnClickListener(x -> openVideo(v));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.bottomMargin = dp(8);
-        row.setLayoutParams(lp);
         return row;
+    }
+
+    private static String categoryLabel(String c) {
+        if ("fanwork".equals(c)) return "同人视频";
+        if ("game".equals(c)) return "游戏视频";
+        return "其他";
     }
 
     private void openVideo(MainActivity.Video v) {

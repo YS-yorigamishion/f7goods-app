@@ -219,23 +219,32 @@ final class HumanError {
     View buildView(Context ctx, Runnable retry) {
         LinearLayout box = new LinearLayout(ctx);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setBackgroundResource(R.drawable.card_bg);
-        int p = dp(ctx, 14);
-        box.setPadding(p, p, p, p);
+
+        // 错误页也不套卡片：一条 1dp 线 + 留白分层
+        View topLine = new View(ctx);
+        topLine.setBackgroundColor(ctx.getColor(R.color.line));
+        box.addView(topLine, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(ctx, 1)));
+
+        LinearLayout inner = new LinearLayout(ctx);
+        inner.setOrientation(LinearLayout.VERTICAL);
+        inner.setPadding(0, dp(ctx, 12), 0, dp(ctx, 4));
+        box.addView(inner);
 
         TextView titleView = new TextView(ctx);
         titleView.setText(title);
-        titleView.setTextSize(14f);
-        titleView.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        titleView.setTextSize(13.5f);
+        titleView.setTypeface(android.graphics.Typeface.create(
+                "sans-serif-medium", android.graphics.Typeface.NORMAL));
         titleView.setTextColor(ctx.getColor(R.color.ink));
-        box.addView(titleView);
+        inner.addView(titleView);
 
         TextView reasonView = new TextView(ctx);
         reasonView.setText(reason);
         reasonView.setTextSize(12f);
         reasonView.setTextColor(ctx.getColor(R.color.muted));
         reasonView.setPadding(0, dp(ctx, 4), 0, dp(ctx, 6));
-        box.addView(reasonView);
+        inner.addView(reasonView);
 
         LinearLayout actions = new LinearLayout(ctx);
         actions.setOrientation(LinearLayout.HORIZONTAL);
@@ -244,7 +253,9 @@ final class HumanError {
         if (retry != null) {
             TextView retryView = new TextView(ctx);
             retryView.setText("重试");
-            retryView.setTextSize(12f);
+            retryView.setTextSize(12.5f);
+            retryView.setTypeface(android.graphics.Typeface.create(
+                    "sans-serif-medium", android.graphics.Typeface.NORMAL));
             retryView.setTextColor(ctx.getColor(R.color.accent));
             retryView.setPadding(0, dp(ctx, 4), dp(ctx, 16), dp(ctx, 4));
             retryView.setOnClickListener(v -> retry.run());
@@ -253,19 +264,19 @@ final class HumanError {
 
         TextView diagToggle = new TextView(ctx);
         diagToggle.setText("诊断信息");
-        diagToggle.setTextSize(12f);
+        diagToggle.setTextSize(11.5f);
         diagToggle.setTextColor(ctx.getColor(R.color.muted));
         diagToggle.setPadding(0, dp(ctx, 4), dp(ctx, 16), dp(ctx, 4));
         actions.addView(diagToggle);
 
         TextView copy = new TextView(ctx);
         copy.setText("复制");
-        copy.setTextSize(12f);
+        copy.setTextSize(11.5f);
         copy.setTextColor(ctx.getColor(R.color.muted));
         copy.setPadding(0, dp(ctx, 4), 0, dp(ctx, 4));
         copy.setVisibility(View.GONE);
         actions.addView(copy);
-        box.addView(actions);
+        inner.addView(actions);
 
         TextView diag = new TextView(ctx);
         diag.setText(diagnostics(ctx));
@@ -274,7 +285,7 @@ final class HumanError {
         diag.setTextIsSelectable(true);
         diag.setPadding(0, dp(ctx, 6), 0, 0);
         diag.setVisibility(View.GONE);
-        box.addView(diag);
+        inner.addView(diag);
 
         diagToggle.setOnClickListener(v -> {
             boolean show = diag.getVisibility() != View.VISIBLE;
@@ -354,7 +365,8 @@ final class HumanError {
         TextView title = new TextView(web.getContext());
         title.setText(error.title);
         title.setTextSize(17f);
-        title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        title.setTypeface(android.graphics.Typeface.create(
+                android.graphics.Typeface.SERIF, android.graphics.Typeface.BOLD));
         title.setTextColor(web.getContext().getColor(R.color.ink));
         title.setGravity(Gravity.CENTER);
         box.addView(title);
@@ -369,7 +381,9 @@ final class HumanError {
 
         TextView retry = new TextView(web.getContext());
         retry.setText("重试");
-        retry.setTextSize(14f);
+        retry.setTextSize(13.5f);
+        retry.setTypeface(android.graphics.Typeface.create(
+                "sans-serif-medium", android.graphics.Typeface.NORMAL));
         retry.setTextColor(web.getContext().getColor(R.color.accent));
         retry.setGravity(Gravity.CENTER);
         retry.setPadding(dp(web.getContext(), 18), dp(web.getContext(), 8),
@@ -386,7 +400,7 @@ final class HumanError {
 
         TextView browser = new TextView(web.getContext());
         browser.setText("用浏览器打开");
-        browser.setTextSize(13f);
+        browser.setTextSize(12.5f);
         browser.setTextColor(web.getContext().getColor(R.color.muted));
         browser.setGravity(Gravity.CENTER);
         browser.setPadding(dp(web.getContext(), 18), dp(web.getContext(), 8),
@@ -405,7 +419,7 @@ final class HumanError {
         String diagText = error.diagnostics(web.getContext());
         TextView diagToggle = new TextView(web.getContext());
         diagToggle.setText("诊断信息");
-        diagToggle.setTextSize(12f);
+        diagToggle.setTextSize(11.5f);
         diagToggle.setTextColor(web.getContext().getColor(R.color.muted));
         diagToggle.setGravity(Gravity.CENTER);
         diagToggle.setPadding(0, dp(web.getContext(), 12), 0, dp(web.getContext(), 4));
@@ -422,7 +436,7 @@ final class HumanError {
 
         TextView copy = new TextView(web.getContext());
         copy.setText("复制诊断信息");
-        copy.setTextSize(12f);
+        copy.setTextSize(11.5f);
         copy.setTextColor(web.getContext().getColor(R.color.accent));
         copy.setGravity(Gravity.CENTER);
         copy.setPadding(0, dp(web.getContext(), 4), 0, 0);

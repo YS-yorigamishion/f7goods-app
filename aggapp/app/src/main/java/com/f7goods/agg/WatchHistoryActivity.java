@@ -2,6 +2,7 @@ package com.f7goods.agg;
 
 import android.app.AlertDialog;
 import android.content.Intent;
+import android.content.res.Configuration;
 import android.graphics.Typeface;
 import android.os.Bundle;
 import android.text.TextUtils;
@@ -52,6 +53,17 @@ public class WatchHistoryActivity extends ComponentActivity {
         reload();
     }
 
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        Washi.applySystemBars(this);
+        getWindow().getDecorView().post(() -> {
+            Washi.applySystemBars(this);
+            buildUi();
+            reload();
+        });
+    }
+
     private void buildUi() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -61,8 +73,8 @@ public class WatchHistoryActivity extends ComponentActivity {
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setBackgroundColor(getColor(R.color.card));
-        bar.setPadding(dp(14), 0, dp(14), 0);
+        bar.setBackgroundColor(getColor(R.color.paper));
+        bar.setPadding(dp(12), 0, dp(16), 0);
 
         TextView back = new TextView(this);
         back.setText("‹");
@@ -73,15 +85,15 @@ public class WatchHistoryActivity extends ComponentActivity {
         bar.addView(back);
 
         titleView = new TextView(this);
-        titleView.setTextSize(15f);
-        titleView.setTypeface(Typeface.DEFAULT_BOLD);
+        titleView.setTextSize(17f);
+        Washi.serif(titleView, true);
         titleView.setTextColor(getColor(R.color.ink));
         bar.addView(titleView, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         clearBtn = new TextView(this);
         clearBtn.setText("清空");
-        clearBtn.setTextSize(13f);
+        clearBtn.setTextSize(12.5f);
         clearBtn.setTextColor(getColor(R.color.accent));
         clearBtn.setPadding(dp(12), dp(10), 0, dp(10));
         clearBtn.setOnClickListener(v -> confirmClear());
@@ -93,8 +105,8 @@ public class WatchHistoryActivity extends ComponentActivity {
         FrameLayout content = new FrameLayout(this);
         list = new ListView(this);
         list.setDivider(null);
-        list.setDividerHeight(dp(8));
-        list.setPadding(dp(12), dp(12), dp(12), dp(12));
+        list.setDividerHeight(0);
+        list.setPadding(dp(16), dp(4), dp(16), dp(12));
         list.setClipToPadding(false);
         list.setBackgroundColor(getColor(R.color.paper));
         adapter = new HistoryAdapter();
@@ -164,8 +176,8 @@ public class WatchHistoryActivity extends ComponentActivity {
     private View buildRow(WatchHistory.Entry entry) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setBackgroundResource(R.drawable.card_bg);
-        row.setPadding(dp(10), dp(10), dp(8), dp(10));
+        row.setBackgroundResource(R.drawable.row_bottom_line);
+        row.setPadding(0, dp(12), 0, dp(12));
 
         ImageView cover = new ImageView(this);
         cover.setScaleType(ImageView.ScaleType.CENTER_CROP);
@@ -189,9 +201,9 @@ public class WatchHistoryActivity extends ComponentActivity {
 
         if (!TextUtils.isEmpty(entry.author)) {
             TextView author = new TextView(this);
-            author.setText("UP · " + entry.author);
+            author.setText(Washi.authorLine(this, entry.author));
             author.setTextSize(11.5f);
-            author.setTextColor(getColor(R.color.ink));
+            author.setTextColor(getColor(R.color.muted));
             author.setSingleLine(true);
             author.setEllipsize(TextUtils.TruncateAt.END);
             author.setPadding(0, dp(4), 0, 0);
@@ -214,10 +226,10 @@ public class WatchHistoryActivity extends ComponentActivity {
 
         TextView delete = new TextView(this);
         delete.setText("删除");
-        delete.setTextSize(11f);
+        delete.setTextSize(11.5f);
         delete.setTextColor(getColor(R.color.accent));
         delete.setGravity(Gravity.CENTER);
-        delete.setPadding(dp(8), dp(10), dp(8), dp(10));
+        delete.setPadding(dp(8), dp(10), dp(4), dp(10));
         delete.setOnClickListener(v -> delete(entry));
         row.addView(delete);
         return row;
