@@ -96,7 +96,6 @@ public class MainActivity extends ComponentActivity {
     private int tab = 0;
 
     private WebView webF7;
-    private FrameLayout f7Shell;
     private WebView webWiki;
     private WebView detailWeb;
     private ExoPlayer player;
@@ -304,8 +303,7 @@ public class MainActivity extends ComponentActivity {
         View target;
         if (index == 0) {
             if (webF7 == null) webF7 = buildWebView(HOME_F7);
-            if (f7Shell == null) f7Shell = buildF7Shell();
-            target = f7Shell;
+            target = webF7;
         } else if (index == 1) {
             if (webWiki == null) webWiki = buildWebView(HOME_WIKI);
             target = webWiki;
@@ -444,42 +442,6 @@ public class MainActivity extends ComponentActivity {
         });
         web.loadUrl(url);
         return web;
-    }
-
-    /**
-     * 周边页外壳：WebView + 右上角「分享」。
-     * 站点自己有一条顶栏，所以分享按钮做成小圆角浮层，不新增一行 App 顶栏，
-     * 也不改动站点快捷导航注入。
-     */
-    private FrameLayout buildF7Shell() {
-        FrameLayout shell = new FrameLayout(this);
-        shell.setBackgroundColor(getColor(R.color.paper));
-        shell.addView(webF7, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-
-        TextView share = new TextView(this);
-        share.setText("分享");
-        share.setTextSize(11f);
-        share.setTextColor(getColor(R.color.accent));
-        share.setGravity(Gravity.CENTER);
-        share.setPadding(dp(12), dp(6), dp(12), dp(6));
-        share.setBackgroundResource(R.drawable.chip_bg);
-        share.setContentDescription("分享当前页面");
-        share.setElevation(dp(3));
-        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.gravity = Gravity.TOP | Gravity.END;
-        lp.setMargins(0, dp(8), dp(10), 0);
-        share.setOnClickListener(v -> shareF7Page());
-        shell.addView(share, lp);
-        return shell;
-    }
-
-    /** 分享周边页当前 URL；WebView 还没拿到 URL 时退回站点首页。 */
-    private void shareF7Page() {
-        String url = webF7 == null ? null : webF7.getUrl();
-        if (url == null || url.trim().isEmpty()) url = HOME_F7;
-        ShareUtil.shareUrl(this, "f7goods 周边", url);
     }
 
     private boolean openExternalIfNeeded(Uri uri) {
