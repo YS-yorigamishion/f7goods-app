@@ -162,8 +162,11 @@ public class BiliVideoDetailActivity extends ComponentActivity {
             updateProgress();
             tickCount++;
             if (tickCount % 16 == 0 && player != null) {
-                PlaybackPrefs.savePosition(BiliVideoDetailActivity.this, bvid,
-                        player.getCurrentPosition());
+                long position = player.getCurrentPosition();
+                PlaybackPrefs.savePosition(BiliVideoDetailActivity.this, bvid, position);
+                if (player.isPlaying()) {
+                    WatchHistory.updatePosition(BiliVideoDetailActivity.this, bvid, position);
+                }
             }
             handler.postDelayed(this, 300);
         }
@@ -1454,6 +1457,14 @@ public class BiliVideoDetailActivity extends ComponentActivity {
         detailErrorBox.setVisibility(View.GONE);
     }
 
+    /** 打开详情且拿到标题/封面/作者后写入观看历史；播放过程中继续更新位置。 */
+    private void recordWatchHistory(long position) {
+        if (TextUtils.isEmpty(bvid) || TextUtils.isEmpty(videoTitle)) return;
+        String cover = coverUrl;
+        if (cover != null && cover.startsWith("//")) cover = "https:" + cover;
+        WatchHistory.record(this, bvid, videoTitle, cover, ownerName, position);
+    }
+
     private void loadDetail() {
         new Thread(() -> {
             try {                JSONObject view = getJson(
@@ -1486,6 +1497,9 @@ public class BiliVideoDetailActivity extends ComponentActivity {
                     metaView.setText(buildMeta(ownerName, play, pubdate, duration));
                     MainActivity.ImageLoader.load(ownerFace, ownerAvatar);
                     refreshActionButtons();
+                    // 详情拿到标题/封面/作者即记录观看历史；播放过程中再更新进度
+                    recordWatchHistory(PlaybackPrefs.rememberPosition(this)
+                            ? PlaybackPrefs.position(this, bvid) : 0L);
                     if (TextUtils.isEmpty(desc.trim())) {
                         descView.setText("暂无简介");
                         descView.setTextColor(getColor(R.color.muted));
@@ -2165,7 +2179,10 @@ public class BiliVideoDetailActivity extends ComponentActivity {
     @Override
     protected void onStop() {
         super.onStop();
-        if (player != null) player.pause();
+        if (player != null) {
+            player.pause();
+            WatchHistory.updatePosition(this, bvid, player.getCurrentPosition());
+        }
     }
 
     @Override
@@ -2180,6 +2197,9 @@ public class BiliVideoDetailActivity extends ComponentActivity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        if (player != null) {
+            WatchHistory.updatePosition(this, bvid, player.getCurrentPosition());
+        }
         handler.removeCallbacksAndMessages(null);
         if (player != null) {
             player.release();
