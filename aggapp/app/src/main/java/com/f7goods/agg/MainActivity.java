@@ -11,6 +11,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
+import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
@@ -21,6 +22,10 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.text.SpannableString;
+import android.text.Spanned;
+import android.text.style.ForegroundColorSpan;
+import android.text.style.TypefaceSpan;
 import android.util.Log;
 import android.util.LruCache;
 import android.view.Gravity;
@@ -113,6 +118,8 @@ public class MainActivity extends ComponentActivity {
     private RecyclerView biliList;
     private TextView biliStatus;
     private TextView biliLoginBtn;
+    /** masthead 常驻的「屏蔽 N」入口 */
+    private TextView biliBlockBtn;
     private boolean lastLoggedIn = false;
     /** 「我的」页上次渲染时的登录态，用于从登录页/退出登录返回后刷新 */
     private boolean lastMineLoggedIn = false;
@@ -323,10 +330,52 @@ public class MainActivity extends ComponentActivity {
         }
         content.addView(target, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        applyTabChrome();
+    }
+
+    /** 底栏纸色、选中朱印与文字色：代码取色，切换深浅色后立即生效。 */
+    private void applyTabChrome() {
+        LinearLayout tabbar = findViewById(R.id.tabbar);
+        if (tabbar != null) tabbar.setBackground(Washi.tabbarBackground(this));
         for (int i = 0; i < tabs.length; i++) {
-            tabs[i].setTextColor(i == index ? getColor(R.color.accent) : getColor(R.color.muted));
-            tabs[i].setTypeface(i == index ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+            boolean selected = i == tab;
+            tabs[i].setTextColor(selected ? getColor(R.color.accent) : getColor(R.color.muted));
+            tabs[i].setTypeface(selected ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+            tabs[i].setBackground(selected ? Washi.tabUnderline(this) : null);
         }
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        Washi.applySystemBars(this);
+        // manifest 里声明了自处理 uiMode：等框架完成资源切换后再重建原生页，
+        // 否则 drawable 可能仍取到上一套配置的颜色。WebView 不重建、不注入。
+        content.post(() -> {
+            Washi.applySystemBars(this);
+            View tabbar = findViewById(R.id.tabbar);
+            if (tabbar != null) tabbar.setBackground(Washi.tabbarBackground(this));
+            if (webF7 != null) webF7.setBackgroundColor(getColor(R.color.paper));
+            if (webWiki != null) webWiki.setBackgroundColor(getColor(R.color.paper));
+            biliView = null;
+            chipRow = null;
+            biliList = null;
+            biliStatus = null;
+            biliBlockBtn = null;
+            bili412Box = null;
+            bili412Text = null;
+            bili412Detail = null;
+            bili412DetailToggle = null;
+            biliErrorBox = null;
+            biliErrorView = null;
+            loadMoreView = null;
+            if (snackbar != null) hideUndoSnackbar();
+            if (blockSheet != null && blockSheet.isShowing()) blockSheet.dismiss();
+            if (blockedListDialog != null && blockedListDialog.isShowing()) {
+                blockedListDialog.dismiss();
+            }
+            showTab(tab);
+        });
     }
 
     // ================= WebView =================
@@ -482,57 +531,66 @@ public class MainActivity extends ComponentActivity {
 
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
-        header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding(dp(16), dp(10), dp(12), dp(2));
+        header.setGravity(Gravity.BOTTOM);
+        header.setPadding(dp(16), dp(9), dp(16), 0);
 
         TextView title = new TextView(this);
         title.setText("视频");
-        title.setTextSize(18f);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextSize(22f);
+        Washi.serif(title, true);
+        title.setLetterSpacing(0.03f);
         title.setTextColor(getColor(R.color.ink));
+        title.setPadding(0, 0, 0, dp(3));
         header.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        // 全局搜索入口：放在右侧操作区最前，图标 36dp，360dp 宽度下也不挤掉登录/屏蔽/刷新
-        ImageButton searchBtn = new ImageButton(this);
-        searchBtn.setImageResource(R.drawable.ic_search);
-        searchBtn.setBackground(null);
-        searchBtn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-        searchBtn.setPadding(dp(6), dp(6), dp(6), dp(6));
-        searchBtn.setContentDescription("全局搜索");
-        searchBtn.setOnClickListener(v ->
-                startActivity(new Intent(this, SearchActivity.class)));
-        header.addView(searchBtn, new LinearLayout.LayoutParams(dp(36), dp(36)));
-
-        biliLoginBtn = new TextView(this);
-        biliLoginBtn.setTextSize(12f);
-        biliLoginBtn.setPadding(dp(10), dp(8), dp(10), dp(8));
-        biliLoginBtn.setOnClickListener(v -> onBiliLoginClick());
-        header.addView(biliLoginBtn);
-        updateBiliLoginBtn();
-
-        TextView blockBtn = new TextView(this);
-        blockBtn.setText("屏蔽设置");
-        blockBtn.setTextSize(12f);
-        blockBtn.setTextColor(getColor(R.color.accent));
-        blockBtn.setPadding(dp(10), dp(8), dp(10), dp(8));
-        blockBtn.setOnClickListener(v -> showBlockSettings());
-        header.addView(blockBtn);
+        // 右上只留「屏蔽 N」与「刷新」；B 站登录入口统一收进「我的 → B 站账号」
+        biliBlockBtn = new TextView(this);
+        biliBlockBtn.setTextSize(12f);
+        biliBlockBtn.setPadding(dp(10), dp(6), dp(10), dp(6));
+        biliBlockBtn.setOnClickListener(v -> showBlockSettings());
+        header.addView(biliBlockBtn);
+        updateBlockCountLabel();
 
         TextView refreshBtn = new TextView(this);
         refreshBtn.setText("刷新");
         refreshBtn.setTextSize(12f);
         refreshBtn.setTextColor(getColor(R.color.muted));
-        refreshBtn.setPadding(dp(8), dp(8), dp(8), dp(8));
+        refreshBtn.setPadding(dp(6), dp(6), dp(2), dp(6));
         refreshBtn.setOnClickListener(v -> loadBili(false));
         header.addView(refreshBtn);
 
         root.addView(header);
 
+        // 纸面搜索栏：34dp，点开全局搜索页
+        LinearLayout search = new LinearLayout(this);
+        search.setOrientation(LinearLayout.HORIZONTAL);
+        search.setGravity(Gravity.CENTER_VERTICAL);
+        search.setBackgroundResource(R.drawable.search_bg);
+        search.setPadding(dp(10), 0, dp(10), 0);
+        ImageView searchIcon = new ImageView(this);
+        searchIcon.setImageResource(R.drawable.ic_search);
+        searchIcon.setAlpha(0.6f);
+        search.addView(searchIcon, new LinearLayout.LayoutParams(dp(14), dp(14)));
+        TextView searchHint = new TextView(this);
+        searchHint.setText("搜七都、UP 主、标签");
+        searchHint.setTextSize(12f);
+        searchHint.setTextColor(getColor(R.color.muted));
+        searchHint.setPadding(dp(7), 0, 0, 0);
+        searchHint.setSingleLine(true);
+        searchHint.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        search.addView(searchHint, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        search.setOnClickListener(v -> startActivity(new Intent(this, SearchActivity.class)));
+        LinearLayout.LayoutParams searchLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(34));
+        searchLp.setMargins(dp(16), dp(9), dp(16), 0);
+        root.addView(search, searchLp);
+
         HorizontalScrollView hs = new HorizontalScrollView(this);
         hs.setHorizontalScrollBarEnabled(false);
         chipRow = new LinearLayout(this);
         chipRow.setOrientation(LinearLayout.HORIZONTAL);
-        chipRow.setPadding(dp(14), dp(10), dp(14), dp(6));
+        chipRow.setPadding(dp(16), dp(10), dp(16), 0);
         hs.addView(chipRow, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         root.addView(hs);
@@ -540,7 +598,7 @@ public class MainActivity extends ComponentActivity {
         biliStatus = new TextView(this);
         biliStatus.setTextColor(getColor(R.color.muted));
         biliStatus.setTextSize(11f);
-        biliStatus.setPadding(dp(16), dp(4), dp(16), dp(8));
+        biliStatus.setPadding(dp(16), dp(8), dp(16), dp(7));
         biliStatus.setText("加载中…");
         root.addView(biliStatus);
 
@@ -553,7 +611,7 @@ public class MainActivity extends ComponentActivity {
         LinearLayout noticeRow = new LinearLayout(this);
         noticeRow.setOrientation(LinearLayout.HORIZONTAL);
         noticeRow.setGravity(Gravity.CENTER_VERTICAL);
-        noticeRow.setBackgroundResource(R.drawable.chip_bg);
+        noticeRow.setBackgroundResource(R.drawable.chip_outline_bg);
         noticeRow.setPadding(dp(12), dp(8), dp(6), dp(8));
 
         bili412Text = new TextView(this);
@@ -607,7 +665,7 @@ public class MainActivity extends ComponentActivity {
         root.addView(biliErrorBox);
 
         biliList = new RecyclerView(this);
-        biliList.setPadding(dp(12), 0, dp(12), dp(12));
+        biliList.setPadding(dp(16), 0, dp(16), dp(12));
         biliList.setClipToPadding(true);
         biliList.setItemAnimator(null);
         biliList.setBackgroundColor(getColor(R.color.paper));
@@ -674,6 +732,8 @@ public class MainActivity extends ComponentActivity {
         loadMoreView.setOnClickListener(v -> onLoadMoreClicked());
         root.addView(loadMoreView, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        // 深色切换重建视图时，把已加载的数据重新挂回新 adapter，避免列表空白
+        if (!videos.isEmpty()) applyBlockFilter();
         rebuildChips();
         return root;
     }
@@ -750,28 +810,37 @@ public class MainActivity extends ComponentActivity {
         addChip("游戏视频", category.equals("game"), () -> { category = "game"; rebuildChips(); loadBili(false); });
         addChip("同人视频", category.equals("fanwork"), () -> { category = "fanwork"; rebuildChips(); loadBili(false); });
         addChip("其他", category.equals("other"), () -> { category = "other"; rebuildChips(); loadBili(false); });
-        addChip(blockRules.isBlockAi() ? "已屏蔽 AI" : "显示 AI", blockRules.isBlockAi(), () -> {
-            blockRules.setBlockAi(!blockRules.isBlockAi());
-            rebuildChips();
-            applyBlockFilter();
-        });
+        // AI / 默认屏蔽统一只在屏蔽弹层里改，这里不再重复一个开关
     }
 
     private void addChip(String label, boolean active, Runnable onClick) {
         TextView chip = new TextView(this);
         chip.setText(label);
-        chip.setTextSize(12f);
+        chip.setTextSize(11.5f);
         chip.setGravity(Gravity.CENTER);
-        chip.setPadding(dp(13), dp(7), dp(13), dp(7));
-        chip.setBackgroundResource(active ? R.drawable.card_bg : R.drawable.chip_bg);
+        chip.setPadding(dp(9), 0, dp(9), 0);
+        chip.setBackgroundResource(active ? R.drawable.chip_on_bg : R.drawable.chip_outline_bg);
         chip.setTextColor(active ? getColor(R.color.accent) : getColor(R.color.muted));
-        if (active) chip.setTypeface(Typeface.DEFAULT_BOLD);
+        if (active) chip.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.rightMargin = dp(8);
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(26));
+        lp.rightMargin = dp(6);
         chip.setLayoutParams(lp);
         chip.setOnClickListener(v -> onClick.run());
         chipRow.addView(chip);
+    }
+
+    /** masthead 的「屏蔽 N」：前缀次墨、数字墨色，点击打开屏蔽弹层。 */
+    private void updateBlockCountLabel() {
+        if (biliBlockBtn == null) return;
+        SpannableString text = new SpannableString("屏蔽 " + blockedDecisions.size());
+        text.setSpan(new ForegroundColorSpan(getColor(R.color.muted)),
+                0, 3, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        text.setSpan(new ForegroundColorSpan(getColor(R.color.ink)),
+                3, text.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        text.setSpan(new TypefaceSpan("sans-serif-medium"),
+                3, text.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        biliBlockBtn.setText(text);
     }
 
     private void updateBiliLoginBtn() {
@@ -1298,6 +1367,7 @@ public class MainActivity extends ComponentActivity {
     /** 状态栏固定展示「已加载 N · 屏蔽 M」，其余提示作为附加信息。 */
     private void updateBiliStatus(String extra) {
         if (biliStatus == null) return;
+        updateBlockCountLabel();
         if (videos.isEmpty()) {
             if (loadState == LoadState.BACKOFF) {
                 biliStatus.setText(backoffText());
@@ -1344,33 +1414,55 @@ public class MainActivity extends ComponentActivity {
 
     private ScrollView buildMineView() {
         ScrollView sv = new ScrollView(this);
+        sv.setBackgroundColor(getColor(R.color.paper));
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(16), dp(16), dp(16), dp(24));
+        root.setPadding(dp(16), 0, dp(16), dp(24));
         sv.addView(root);
 
+        // masthead：页名 + 右上「七」印（全页唯一的装饰）
+        LinearLayout mast = new LinearLayout(this);
+        mast.setOrientation(LinearLayout.HORIZONTAL);
+        mast.setGravity(Gravity.CENTER_VERTICAL);
         TextView title = new TextView(this);
         title.setText("我的");
         title.setTextSize(22f);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
+        Washi.serif(title, true);
+        title.setLetterSpacing(0.03f);
         title.setTextColor(getColor(R.color.ink));
-        root.addView(title);
+        mast.addView(title, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView seal = new TextView(this);
+        seal.setText("七");
+        seal.setTextSize(17f);
+        Washi.serif(seal, true);
+        seal.setTextColor(getColor(R.color.card));
+        seal.setGravity(Gravity.CENTER);
+        seal.setBackgroundResource(R.drawable.seal_square);
+        mast.addView(seal, new LinearLayout.LayoutParams(dp(34), dp(34)));
+        root.addView(mast, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(52)));
 
-        addMineSection(root, "内容");
-        addMineRow(root, "收藏夹", () -> openFavorites());
-        addMineRow(root, "观看历史", () ->
-                startActivity(new Intent(this, WatchHistoryActivity.class)));
         boolean loggedIn = BiliAuth.isLoggedIn(this);
         lastMineLoggedIn = loggedIn;
         String accountStatus;
         if (loggedIn) {
             String name = BiliAuth.userName(this);
             accountStatus = name == null || name.trim().isEmpty()
-                    ? "已登录" : "已登录 · " + name.trim();
+                    ? "已登录" : name.trim();
         } else {
             accountStatus = "未登录";
         }
-        addMineRowWithStatus(root, "B 站账号", accountStatus, () -> {
+
+        // —— 内容 ——
+        addMineSection(root, "内容");
+        int favCount = Prefs.loadFavorites(this).size();
+        addMineRow(root, "收藏夹", favCount > 0 ? favCount + " 条" : null,
+                () -> openFavorites());
+        int historyCount = WatchHistory.load(this).size();
+        addMineRow(root, "观看历史", historyCount > 0 ? historyCount + " 条" : null,
+                () -> startActivity(new Intent(this, WatchHistoryActivity.class)));
+        addMineRow(root, "B 站账号", accountStatus, () -> {
             if (BiliAuth.isLoggedIn(this)) {
                 String name = BiliAuth.userName(this);
                 new AlertDialog.Builder(this)
@@ -1389,48 +1481,73 @@ public class MainActivity extends ComponentActivity {
                 startActivity(new Intent(this, BiliLoginActivity.class));
             }
         });
+        endMineGroup(root);
 
+        // —— 屏蔽 ——
         addMineSection(root, "屏蔽");
-        addMineRow(root, "屏蔽管理", () -> showBlockSettings());
+        int blockedCount = blockedDecisions.size();
+        addMineRow(root, "屏蔽管理", blockedCount > 0 ? blockedCount + " 条" : null,
+                () -> showBlockSettings());
+        endMineGroup(root);
 
+        // —— 通用 ——
         addMineSection(root, "通用");
-        addMineRow(root, "播放设置", () ->
-                startActivity(new Intent(this, PlaybackSettingsActivity.class)));
-        addMineRow(root, "贴吧设置", () -> {
+        addMineRow(root, "贴吧设置", null, () -> {
             showTab(4);
             Intent intent = new Intent();
             intent.setClassName(this, "com.huanchengfly.tieba.post.SettingsActivity");
             startActivity(intent);
         });
-        addMineRow(root, "清除缓存与 Cookie", () -> {
+        addMineRow(root, "播放设置", PlaybackPrefs.defaultQualityLabel(this),
+                () -> startActivity(new Intent(this, PlaybackSettingsActivity.class)));
+        addMineRow(root, "清除缓存与 Cookie", null, () -> {
             if (webF7 != null) webF7.clearCache(true);
             if (webWiki != null) webWiki.clearCache(true);
             CookieManager.getInstance().removeAllCookies(null);
             Toast.makeText(this, "已清除", Toast.LENGTH_SHORT).show();
         });
-        addMineRow(root, "崩溃日志", () -> showCrashLog());
+        addMineRow(root, "检查更新", null, () -> UpdateChecker.check(this, true));
         // BFF 地址不再是普通设置项：解锁开发者选项后才出现（连点「关于」里的版本号 7 次）
         if (sp.getBoolean("devUnlocked", false)) {
-            addMineRow(root, "开发者选项", () -> showDevOptions());
+            addMineRow(root, "开发者选项", null, () -> showDevOptions());
         }
+        endMineGroup(root);
 
+        // —— 关于 ——
         addMineSection(root, "关于");
-        addMineRow(root, "检查更新", () -> UpdateChecker.check(this, true));
-        addMineRow(root, "隐私说明", () -> AboutPage.showPrivacy(this));
-        addMineRow(root, "开源许可", () -> AboutPage.showLicenses(this));
-        addMineRow(root, "新手引导", () ->
-                startActivity(new Intent(this, OnboardingActivity.class)));
-        addMineRow(root, "版本 " + AboutPage.versionText(this), () -> showAbout());
+        addMineRow(root, "隐私说明", null, () -> AboutPage.showPrivacy(this));
+        addMineRow(root, "开源许可", null, () -> AboutPage.showLicenses(this));
+        addMineRow(root, "版本", getAppVersionName(), () -> showAbout());
+        endMineGroup(root);
         return sv;
     }
 
     private void addMineSection(LinearLayout parent, String title) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        View tick = new View(this);
+        tick.setBackgroundColor(getColor(R.color.accent));
+        LinearLayout.LayoutParams tickLp = new LinearLayout.LayoutParams(dp(2), dp(10));
+        tickLp.rightMargin = dp(7);
+        row.addView(tick, tickLp);
         TextView label = new TextView(this);
         label.setText(title);
-        label.setTextSize(11f);
-        label.setTextColor(getColor(R.color.muted));
-        label.setPadding(dp(6), dp(18), dp(6), dp(0));
-        parent.addView(label);
+        label.setTextSize(12.5f);
+        Washi.serif(label, true);
+        label.setLetterSpacing(0.05f);
+        label.setTextColor(getColor(R.color.ink));
+        row.addView(label);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(20));
+        lp.topMargin = dp(14);
+        parent.addView(row, lp);
+    }
+
+    /** 组内最后一行不画装订线，靠留白分组。 */
+    private void endMineGroup(LinearLayout parent) {
+        if (parent.getChildCount() == 0) return;
+        parent.getChildAt(parent.getChildCount() - 1).setBackground(null);
     }
 
     private String getAppVersionName() {
@@ -1511,7 +1628,7 @@ public class MainActivity extends ComponentActivity {
         return getSharedPreferences("f7agg_ui", MODE_PRIVATE);
     }
 
-    private void showCrashLog() {
+    void showCrashLog() {
         java.io.File file = new java.io.File(getFilesDir(), "crash-last.txt");
         String text;
         try {
@@ -1552,7 +1669,7 @@ public class MainActivity extends ComponentActivity {
         blockSheetBox = new LinearLayout(this);
         blockSheetBox.setOrientation(LinearLayout.VERTICAL);
         blockSheetBox.setBackgroundResource(R.drawable.sheet_bg);
-        blockSheetBox.setPadding(dp(18), dp(10), dp(18), dp(18));
+        blockSheetBox.setPadding(dp(18), dp(10), dp(18), dp(14));
         buildBlockSettingsContent(blockSheetBox);
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
@@ -1565,7 +1682,7 @@ public class MainActivity extends ComponentActivity {
             win.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
             WindowManager.LayoutParams lp = win.getAttributes();
             lp.gravity = Gravity.BOTTOM;
-            lp.dimAmount = 0.35f;
+            lp.dimAmount = 0.36f;
             win.setAttributes(lp);
             win.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
             win.setWindowAnimations(R.style.SheetAnimation);
@@ -1619,7 +1736,8 @@ public class MainActivity extends ComponentActivity {
         TextView title = new TextView(this);
         title.setText("屏蔽设置");
         title.setTextSize(17f);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
+        Washi.serif(title, true);
+        title.setLetterSpacing(0.04f);
         title.setTextColor(getColor(R.color.ink));
         titleRow.addView(title, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -1629,80 +1747,57 @@ public class MainActivity extends ComponentActivity {
         titleRow.addView(done);
         box.addView(titleRow);
 
+        // 规则作用范围写在标题下，先说清只作用于已加载内容
+        TextView summary = hintText("已加载 " + videos.size()
+                + " · 屏蔽 " + blockedDecisions.size());
+        summary.setPadding(0, dp(1), 0, dp(9));
+        box.addView(summary);
+        box.addView(divider());
+
         // —— AI ——
-        sectionLabel(box, "AI");
-        LinearLayout aiCard = card();
-        aiCard.addView(switchRow("屏蔽 AI 内容", blockRules.isBlockAi(), (button, checked) -> {
-            blockRules.setBlockAi(checked);
-            applyBlockFilter();
-            rebuildChips();
-            if (blockedListDialog != null && blockedListDialog.isShowing()) rebuildBlockedList();
-        }));
-        box.addView(aiCard);
+        sheetSectionHeader(box, "AI", null, null, null);
+        box.addView(switchRow("屏蔽 AI 内容", "标题或标签命中 AI 关键词时隐藏",
+                blockRules.isBlockAi(), (button, checked) -> {
+                    blockRules.setBlockAi(checked);
+                    applyBlockFilter();
+                    rebuildChips();
+                    if (blockedListDialog != null && blockedListDialog.isShowing()) {
+                        rebuildBlockedList();
+                    }
+                }));
 
         // —— 默认屏蔽 ——
-        sectionLabel(box, "默认屏蔽");
-        LinearLayout defaultCard = card();
-        defaultCard.addView(switchRow("屏蔽「单机 / 破解」", blockRules.isBlockDefaults(), (button, checked) -> {
-            blockRules.setBlockDefaults(checked);
-            applyBlockFilter();
-        }));
-        box.addView(defaultCard);
+        sheetSectionHeader(box, "默认屏蔽", null, null, null);
+        box.addView(switchRow("屏蔽「单机 / 破解」", null,
+                blockRules.isBlockDefaults(), (button, checked) -> {
+                    blockRules.setBlockDefaults(checked);
+                    applyBlockFilter();
+                }));
 
         // —— 标签 ——
-        sectionLabel(box, "标签");
-        LinearLayout tagCard = card();
-        tagCard.addView(sectionHeading("已屏蔽标签（" + blockRules.tags().size() + "）",
-                actionText("添加", getColor(R.color.accent), this::addTagDialog)));
-        if (blockRules.tags().isEmpty()) {
-            tagCard.addView(hintText("暂无。长按视频卡上的标签也能屏蔽。"));
-        } else {
-            for (String tag : new ArrayList<>(blockRules.tags())) {
-                tagCard.addView(listRow(tag, "移除", () -> {
-                    blockRules.removeTag(tag);
-                    applyBlockFilter();
-                    rebuildBlockSheet();
-                }));
-            }
-        }
-        box.addView(tagCard);
+        sheetSectionHeader(box, "标签", blockRules.tags().size() + " 条",
+                "添加", this::addTagDialog);
+        box.addView(tagChipFlow(new ArrayList<>(blockRules.tags())));
 
         // —— 作者 ——
-        sectionLabel(box, "作者");
-        LinearLayout authorCard = card();
-        authorCard.addView(sectionHeading("已屏蔽作者（" + blockRules.authors().size() + "）",
-                actionText("添加", getColor(R.color.accent), this::addAuthorDialog)));
+        sheetSectionHeader(box, "作者", blockRules.authors().size() + " 条",
+                "添加", this::addAuthorDialog);
         if (blockRules.authors().isEmpty()) {
-            authorCard.addView(hintText("暂无。长按视频卡上的作者也能屏蔽，按 mid + 名字记录。"));
+            box.addView(hintText("暂无。长按视频卡上的作者也能屏蔽，按 mid + 名字记录。"));
         } else {
+            TagFlowLayout authorFlow = newFlow();
             for (BlockRules.Author author : new ArrayList<>(blockRules.authors())) {
-                authorCard.addView(listRow(author.display(), "移除", () -> {
+                authorFlow.addView(makeSheetChip(author.display(), () -> {
                     blockRules.removeAuthor(author);
                     applyBlockFilter();
                     rebuildBlockSheet();
                 }));
             }
+            box.addView(authorFlow);
         }
-        box.addView(authorCard);
 
         // —— 关键词 ——
-        sectionLabel(box, "关键词");
-        LinearLayout keywordCard = card();
-        keywordCard.addView(hintText("标题 + 标签命中即屏蔽（逗号分隔）"));
-        sheetKwAny = new EditText(this);
-        sheetKwAny.setSingleLine(false);
-        sheetKwAny.setHint("例如：AI绘画, 广告, 代购");
-        sheetKwAny.setText(draftKwAny != null ? draftKwAny : blockRules.keywordsAnyText());
-        keywordCard.addView(sheetKwAny);
-        TextView titleOnlyLabel = hintText("仅标题命中即屏蔽（逗号分隔）");
-        titleOnlyLabel.setPadding(0, dp(10), 0, 0);
-        keywordCard.addView(titleOnlyLabel);
-        sheetKwTitle = new EditText(this);
-        sheetKwTitle.setSingleLine(false);
-        sheetKwTitle.setHint("例如：录播, 低质");
-        sheetKwTitle.setText(draftKwTitle != null ? draftKwTitle : blockRules.keywordsTitleText());
-        keywordCard.addView(sheetKwTitle);
-        TextView saveKw = actionText("保存关键词", getColor(R.color.accent), () -> {
+        sheetSectionHeader(box, "关键词", null, "保存", () -> {
             blockRules.saveKeywords(sheetKwAny == null ? "" : sheetKwAny.getText().toString(),
                     sheetKwTitle == null ? "" : sheetKwTitle.getText().toString());
             draftKwAny = null;
@@ -1711,94 +1806,198 @@ public class MainActivity extends ComponentActivity {
             Toast.makeText(this, "关键词已生效", Toast.LENGTH_SHORT).show();
             rebuildBlockSheet();
         });
-        saveKw.setPadding(0, dp(10), 0, dp(2));
-        keywordCard.addView(saveKw);
-        box.addView(keywordCard);
+        box.addView(sheetFieldLabel("标题 + 标签命中"));
+        sheetKwAny = sheetKeywordField("例如：AI绘画, 广告, 代购",
+                draftKwAny != null ? draftKwAny : blockRules.keywordsAnyText());
+        box.addView(sheetKwAny);
+        box.addView(sheetFieldLabel("仅标题命中"));
+        sheetKwTitle = sheetKeywordField("例如：录播, 低质",
+                draftKwTitle != null ? draftKwTitle : blockRules.keywordsTitleText());
+        box.addView(sheetKwTitle);
 
-        // —— 查看已屏蔽 / 清空 ——
-        sectionLabel(box, "更多");
-        LinearLayout moreCard = card();
-        moreCard.addView(listRow("查看已屏蔽（" + blockedDecisions.size() + " 条）",
-                "查看", this::showBlockedItems));
-        moreCard.addView(listRow("清空所有屏蔽规则", "清空", this::confirmClearBlocks));
-        box.addView(moreCard);
+        // —— 查看已屏蔽 / 清空：收成一行，不再各占一块卡片 ——
+        box.addView(divider());
+        LinearLayout footerRow = new LinearLayout(this);
+        footerRow.setOrientation(LinearLayout.HORIZONTAL);
+        footerRow.setGravity(Gravity.CENTER_VERTICAL);
+        footerRow.setPadding(0, dp(4), 0, 0);
+        TextView viewBlocked = new TextView(this);
+        viewBlocked.setText("查看已屏蔽（" + blockedDecisions.size() + " 条）  ›");
+        viewBlocked.setTextSize(12.5f);
+        viewBlocked.setTextColor(getColor(R.color.ink));
+        viewBlocked.setOnClickListener(v -> showBlockedItems());
+        footerRow.addView(viewBlocked, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        footerRow.addView(actionText("清空", getColor(R.color.muted), this::confirmClearBlocks));
+        box.addView(footerRow);
 
-        TextView footer = hintText("规则只过滤已加载的内容，增删立即生效，不需要重新请求。"
-                + "长按标签或作者可快速屏蔽，底部可撤销。");
-        footer.setPadding(0, dp(12), 0, 0);
+        TextView footer = hintText("规则只过滤已加载的内容，增删立即生效；"
+                + "长按标签或作者也能屏蔽，底部可撤销。");
+        footer.setPadding(0, dp(8), 0, 0);
         box.addView(footer);
     }
 
-    private void sectionLabel(LinearLayout parent, String text) {
+    /** 弹层分区标题：2×9 朱色小签 + 12.5sp 衬线；右侧可带条数与动作。 */
+    private void sheetSectionHeader(LinearLayout parent, String title, String count,
+                                    String action, Runnable onAction) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(11), 0, 0);
+        View tick = new View(this);
+        tick.setBackgroundColor(getColor(R.color.accent));
+        LinearLayout.LayoutParams tickLp = new LinearLayout.LayoutParams(dp(2), dp(9));
+        tickLp.rightMargin = dp(7);
+        row.addView(tick, tickLp);
         TextView label = new TextView(this);
-        label.setText(text);
-        label.setTextSize(11f);
-        label.setTextColor(getColor(R.color.muted));
-        label.setPadding(dp(2), dp(14), dp(2), dp(6));
-        parent.addView(label);
+        label.setText(title);
+        label.setTextSize(12.5f);
+        Washi.serif(label, true);
+        label.setLetterSpacing(0.05f);
+        label.setTextColor(getColor(R.color.ink));
+        row.addView(label);
+        row.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
+        if (count != null && !count.isEmpty()) {
+            TextView countView = new TextView(this);
+            countView.setText(count);
+            countView.setTextSize(11f);
+            countView.setTextColor(getColor(R.color.muted));
+            countView.setPadding(dp(6), 0, 0, 0);
+            row.addView(countView);
+        }
+        if (action != null) {
+            TextView actionView = new TextView(this);
+            actionView.setText(action);
+            actionView.setTextSize(11.5f);
+            actionView.setTextColor(getColor(R.color.accent));
+            actionView.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            actionView.setPadding(dp(10), dp(2), 0, dp(2));
+            if (onAction != null) actionView.setOnClickListener(v -> onAction.run());
+            row.addView(actionView);
+        }
+        parent.addView(row, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+    }
+
+    private View tagChipFlow(List<String> tags) {
+        if (tags.isEmpty()) {
+            return hintText("暂无。长按视频卡上的标签也能屏蔽。");
+        }
+        TagFlowLayout flow = newFlow();
+        for (String tag : tags) {
+            flow.addView(makeSheetChip(tag, () -> {
+                blockRules.removeTag(tag);
+                applyBlockFilter();
+                rebuildBlockSheet();
+            }));
+        }
+        return flow;
+    }
+
+    private TagFlowLayout newFlow() {
+        TagFlowLayout flow = new TagFlowLayout(this);
+        flow.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        flow.setPadding(0, dp(6), 0, 0);
+        return flow;
+    }
+
+    /** 可删 Chip：名字墨色、× 朱色；点一下即移除这条规则。 */
+    private TextView makeSheetChip(String text, Runnable onRemove) {
+        TextView chip = new TextView(this);
+        SpannableString label = new SpannableString(text + "  ×");
+        label.setSpan(new ForegroundColorSpan(getColor(R.color.ink)),
+                0, text.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        label.setSpan(new ForegroundColorSpan(getColor(R.color.accent)),
+                text.length(), label.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        chip.setText(label);
+        chip.setTextSize(11.5f);
+        chip.setSingleLine(true);
+        chip.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        chip.setMaxWidth(dp(160));
+        chip.setGravity(Gravity.CENTER_VERTICAL);
+        chip.setBackgroundResource(R.drawable.chipx_bg);
+        chip.setPadding(dp(9), 0, dp(8), 0);
+        chip.setOnClickListener(v -> {
+            if (onRemove != null) onRemove.run();
+        });
+        chip.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(26)));
+        return chip;
+    }
+
+    private TextView sheetFieldLabel(String text) {
+        TextView view = hintText(text);
+        view.setPadding(0, dp(7), 0, 0);
+        return view;
+    }
+
+    private EditText sheetKeywordField(String hint, String value) {
+        EditText field = new EditText(this);
+        field.setSingleLine(false);
+        field.setHint(hint);
+        field.setText(value);
+        field.setTextSize(12.5f);
+        field.setTextColor(getColor(R.color.ink));
+        field.setHintTextColor(getColor(R.color.muted));
+        field.setBackgroundResource(R.drawable.field_underline);
+        field.setPadding(0, dp(7), 0, dp(7));
+        return field;
+    }
+
+    private View divider() {
+        View line = new View(this);
+        line.setBackgroundColor(getColor(R.color.line));
+        line.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+        return line;
     }
 
     private LinearLayout card() {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackgroundResource(R.drawable.card_bg);
-        card.setPadding(dp(12), dp(4), dp(12), dp(4));
+        card.setBackgroundResource(R.drawable.row_bottom_line);
+        card.setPadding(dp(2), dp(8), dp(2), dp(8));
         return card;
     }
 
-    private LinearLayout sectionHeading(String text, View action) {
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        TextView label = new TextView(this);
-        label.setText(text);
-        label.setTextSize(13f);
-        label.setTextColor(getColor(R.color.ink));
-        row.addView(label, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        if (action != null) row.addView(action);
-        row.setPadding(0, dp(8), 0, dp(4));
-        return row;
-    }
-
-    private View switchRow(String text, boolean checked, CompoundButton.OnCheckedChangeListener listener) {
+    private View switchRow(String text, String note, boolean checked,
+                           CompoundButton.OnCheckedChangeListener listener) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(0, dp(8), 0, dp(8));
+
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
         TextView label = new TextView(this);
         label.setText(text);
         label.setTextSize(13.5f);
         label.setTextColor(getColor(R.color.ink));
-        row.addView(label, new LinearLayout.LayoutParams(0,
+        texts.addView(label);
+        if (note != null && !note.isEmpty()) {
+            TextView sub = new TextView(this);
+            sub.setText(note);
+            sub.setTextSize(11f);
+            sub.setTextColor(getColor(R.color.muted));
+            sub.setPadding(0, dp(1), 0, 0);
+            texts.addView(sub);
+        }
+        row.addView(texts, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
         Switch sw = new Switch(this);
+        Washi.styleSwitch(sw);
         sw.setChecked(checked);
         sw.setOnCheckedChangeListener(listener);
         row.addView(sw);
         return row;
     }
 
-    private View listRow(String text, String action, Runnable onClick) {
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(0, dp(9), 0, dp(9));
-        TextView label = new TextView(this);
-        label.setText(text);
-        label.setTextSize(13f);
-        label.setTextColor(getColor(R.color.ink));
-        label.setMaxLines(2);
-        row.addView(label, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        row.addView(actionText(action, getColor(R.color.muted), onClick));
-        return row;
-    }
-
     private TextView actionText(String text, int color, Runnable onClick) {
         TextView view = new TextView(this);
         view.setText(text);
-        view.setTextSize(12f);
+        view.setTextSize(12.5f);
         view.setTextColor(color);
         view.setPadding(dp(8), dp(6), dp(2), dp(6));
         view.setOnClickListener(v -> onClick.run());
@@ -1952,7 +2151,7 @@ public class MainActivity extends ComponentActivity {
         TextView title = new TextView(this);
         title.setText("视频操作");
         title.setTextSize(17f);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
+        Washi.serif(title, true);
         title.setTextColor(getColor(R.color.ink));
         titleRow.addView(title, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -2015,7 +2214,7 @@ public class MainActivity extends ComponentActivity {
             win.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
             WindowManager.LayoutParams lp = win.getAttributes();
             lp.gravity = Gravity.BOTTOM;
-            lp.dimAmount = 0.35f;
+            lp.dimAmount = 0.36f;
             win.setAttributes(lp);
             win.setWindowAnimations(R.style.SheetAnimation);
         }
@@ -2034,7 +2233,7 @@ public class MainActivity extends ComponentActivity {
         final TextView bar = new TextView(this);
         bar.setText(message + "    点此撤销");
         bar.setTextSize(12.5f);
-        bar.setTextColor(0xFFFFFFFF);
+        bar.setTextColor(getColor(R.color.paper));
         bar.setPadding(dp(16), dp(12), dp(16), dp(12));
         bar.setBackgroundResource(R.drawable.snackbar_bg);
         bar.setGravity(Gravity.CENTER_VERTICAL);
@@ -2087,7 +2286,7 @@ public class MainActivity extends ComponentActivity {
             win.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
             WindowManager.LayoutParams lp = win.getAttributes();
             lp.gravity = Gravity.BOTTOM;
-            lp.dimAmount = 0.35f;
+            lp.dimAmount = 0.36f;
             win.setAttributes(lp);
             win.setWindowAnimations(R.style.SheetAnimation);
         }
@@ -2124,7 +2323,7 @@ public class MainActivity extends ComponentActivity {
         TextView title = new TextView(this);
         title.setText("查看已屏蔽");
         title.setTextSize(17f);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
+        Washi.serif(title, true);
         title.setTextColor(getColor(R.color.ink));
         titleRow.addView(title, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -2158,7 +2357,7 @@ public class MainActivity extends ComponentActivity {
 
         for (BlockRules.Decision d : new ArrayList<>(blockedDecisions)) {
             LinearLayout item = card();
-            item.setPadding(dp(12), dp(10), dp(12), dp(10));
+            item.setPadding(dp(2), dp(10), dp(2), dp(10));
             LinearLayout.LayoutParams itemLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             itemLp.topMargin = dp(8);
@@ -2212,48 +2411,51 @@ public class MainActivity extends ComponentActivity {
 
 
     private void addMineRow(LinearLayout parent, String label, Runnable onClick) {
-        TextView row = new TextView(this);
-        row.setText(label);
-        row.setTextSize(14f);
-        row.setTextColor(getColor(R.color.ink));
-        row.setPadding(dp(14), dp(16), dp(14), dp(16));
-        row.setBackgroundResource(R.drawable.card_bg);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(10);
-        row.setLayoutParams(lp);
-        row.setOnClickListener(v -> onClick.run());
-        parent.addView(row);
+        addMineRow(parent, label, null, onClick);
     }
 
-    /** 带右侧状态文字的设置行（如「B 站账号  未登录」） */
-    private void addMineRowWithStatus(LinearLayout parent, String label, String status,
-                                      Runnable onClick) {
+    /** 42dp 设置行：左标签 13.5sp，右侧 11.5sp 状态 + 「›」，底部 1dp 装订线。 */
+    private void addMineRow(LinearLayout parent, String label, String value, Runnable onClick) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(14), dp(16), dp(14), dp(16));
-        row.setBackgroundResource(R.drawable.card_bg);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(10);
-        row.setLayoutParams(lp);
+        row.setBackgroundResource(R.drawable.row_bottom_line);
+        row.setMinimumHeight(dp(42));
 
         TextView name = new TextView(this);
         name.setText(label);
-        name.setTextSize(14f);
+        name.setTextSize(13.5f);
         name.setTextColor(getColor(R.color.ink));
-        row.addView(name, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        name.setSingleLine(true);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        row.addView(name, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        TextView value = new TextView(this);
-        value.setText(status);
-        value.setTextSize(13f);
-        value.setTextColor(getColor(R.color.muted));
-        row.addView(value);
+        if (value != null && !value.trim().isEmpty()) {
+            TextView status = new TextView(this);
+            status.setText(value);
+            status.setTextSize(11.5f);
+            status.setTextColor(getColor(R.color.muted));
+            status.setSingleLine(true);
+            status.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            status.setMaxWidth(dp(150));
+            status.setPadding(dp(8), 0, 0, 0);
+            row.addView(status);
+        }
 
-        row.setOnClickListener(v -> onClick.run());
-        parent.addView(row);
+        if (onClick != null) {
+            TextView chevron = new TextView(this);
+            chevron.setText("›");
+            chevron.setTextSize(16f);
+            chevron.setTextColor(getColor(R.color.muted));
+            chevron.setAlpha(0.42f);
+            chevron.setPadding(dp(6), 0, 0, 0);
+            row.addView(chevron);
+            row.setOnClickListener(v -> onClick.run());
+        }
+
+        parent.addView(row, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(42)));
     }
 
     private void editBff() {
@@ -3578,22 +3780,24 @@ public class MainActivity extends ComponentActivity {
             }
             Video v = data.get(position);
             TextView title = view.findViewById(R.id.title);
+            TextView author = view.findViewById(R.id.author);
             TextView meta = view.findViewById(R.id.meta);
-            TextView categoryView = view.findViewById(R.id.category);
-            TextView playView = view.findViewById(R.id.play);
             TextView durationView = view.findViewById(R.id.duration);
             TextView star = view.findViewById(R.id.star);
+            TextView moreView = view.findViewById(R.id.cardMore);
+            View faved = view.findViewById(R.id.faved);
             ImageView cover = view.findViewById(R.id.cover);
+            View rightColumn = (View) star.getParent();
 
             title.setText(v.title);
-            StringBuilder sb = new StringBuilder();
-            if (v.author != null && !v.author.isEmpty()) sb.append(v.author);
-            String date = formatDate(v.publishedAt);
-            if (!date.isEmpty()) {
-                if (sb.length() > 0) sb.append(" · ");
-                sb.append(date);
+            if (v.author != null && !v.author.trim().isEmpty()) {
+                author.setVisibility(View.VISIBLE);
+                author.setText(Washi.authorLine(context, v.author));
+            } else {
+                author.setVisibility(View.GONE);
             }
-            meta.setText(sb.toString());
+            meta.setText(formatDate(v.publishedAt));
+            meta.setVisibility(formatDate(v.publishedAt).isEmpty() ? View.GONE : View.VISIBLE);
 
             if (v.duration != null && !v.duration.isEmpty()) {
                 durationView.setText(v.duration);
@@ -3602,15 +3806,11 @@ public class MainActivity extends ComponentActivity {
                 durationView.setVisibility(View.GONE);
             }
 
-            categoryView.setText(categoryLabel(v.category));
-            if ("fanwork".equals(v.category)) {
-                categoryView.setTextColor(context.getColor(R.color.accent));
-            } else if ("game".equals(v.category)) {
-                categoryView.setTextColor(0xFF3D8B6E);
-            } else {
-                categoryView.setTextColor(context.getColor(R.color.muted));
-            }
-            playView.setText(formatPlay(v.play));
+            // 收藏夹页保留 ☆ 取消收藏：⋯ 与「藏」印只在视频列表里出现
+            moreView.setVisibility(View.GONE);
+            faved.setVisibility(View.GONE);
+            rightColumn.setVisibility(View.VISIBLE);
+            star.setVisibility(View.VISIBLE);
             ImageLoader.load(v.cover, cover);
 
             boolean fav = Prefs.isFavorite(context, v.id);

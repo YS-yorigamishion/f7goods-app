@@ -2,6 +2,7 @@ package com.f7goods.agg;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.content.res.Configuration;
 import android.graphics.Typeface;
 import android.os.Bundle;
 import android.view.Gravity;
@@ -59,6 +60,18 @@ public class OnboardingActivity extends ComponentActivity {
         renderPage(0);
     }
 
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        Washi.applySystemBars(this);
+        getWindow().getDecorView().post(() -> {
+            Washi.applySystemBars(this);
+            int current = page;
+            buildUi();
+            renderPage(current);
+        });
+    }
+
     private void buildUi() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -69,19 +82,20 @@ public class OnboardingActivity extends ComponentActivity {
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setPadding(dp(18), 0, dp(10), 0);
+        bar.setPadding(dp(16), 0, dp(8), 0);
 
         TextView title = new TextView(this);
         title.setText("新手引导");
-        title.setTextSize(15f);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextSize(17f);
+        Washi.serif(title, true);
+        title.setLetterSpacing(0.04f);
         title.setTextColor(getColor(R.color.ink));
         bar.addView(title, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         TextView skip = new TextView(this);
         skip.setText("跳过");
-        skip.setTextSize(13f);
+        skip.setTextSize(12.5f);
         skip.setTextColor(getColor(R.color.muted));
         skip.setPadding(dp(12), dp(10), dp(12), dp(10));
         skip.setOnClickListener(v -> finishOnboarding());
@@ -94,7 +108,7 @@ public class OnboardingActivity extends ComponentActivity {
         scrollView.setFillViewport(true);
         pageBox = new LinearLayout(this);
         pageBox.setOrientation(LinearLayout.VERTICAL);
-        pageBox.setPadding(dp(20), dp(4), dp(20), dp(16));
+        pageBox.setPadding(dp(16), dp(4), dp(16), dp(16));
         scrollView.addView(pageBox);
         root.addView(scrollView, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
@@ -104,7 +118,7 @@ public class OnboardingActivity extends ComponentActivity {
         dotsRow.setGravity(Gravity.CENTER);
         for (int i = 0; i < PAGE_COUNT; i++) {
             TextView dot = new TextView(this);
-            dot.setTextSize(13f);
+            dot.setTextSize(12f);
             dot.setPadding(dp(5), 0, dp(5), 0);
             dots[i] = dot;
             dotsRow.addView(dot);
@@ -115,11 +129,11 @@ public class OnboardingActivity extends ComponentActivity {
         LinearLayout actions = new LinearLayout(this);
         actions.setOrientation(LinearLayout.HORIZONTAL);
         actions.setGravity(Gravity.CENTER_VERTICAL);
-        actions.setPadding(dp(20), dp(8), dp(20), dp(18));
+        actions.setPadding(dp(16), dp(8), dp(16), dp(16));
 
         prevBtn = new TextView(this);
         prevBtn.setText("上一步");
-        prevBtn.setTextSize(14f);
+        prevBtn.setTextSize(13.5f);
         prevBtn.setTextColor(getColor(R.color.muted));
         prevBtn.setPadding(dp(4), dp(12), dp(4), dp(12));
         prevBtn.setOnClickListener(v -> {
@@ -129,8 +143,8 @@ public class OnboardingActivity extends ComponentActivity {
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         nextBtn = new TextView(this);
-        nextBtn.setTextSize(14f);
-        nextBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        nextBtn.setTextSize(13.5f);
+        nextBtn.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         nextBtn.setTextColor(getColor(R.color.accent));
         nextBtn.setGravity(Gravity.END);
         nextBtn.setPadding(dp(12), dp(12), dp(4), dp(12));
@@ -203,7 +217,8 @@ public class OnboardingActivity extends ComponentActivity {
         TextView view = new TextView(this);
         view.setText(text);
         view.setTextSize(20f);
-        view.setTypeface(Typeface.DEFAULT_BOLD);
+        Washi.serif(view, true);
+        view.setLetterSpacing(0.02f);
         view.setTextColor(getColor(R.color.ink));
         view.setPadding(0, dp(6), 0, dp(8));
         return view;
@@ -212,7 +227,7 @@ public class OnboardingActivity extends ComponentActivity {
     private TextView paragraph(String text) {
         TextView view = new TextView(this);
         view.setText(text);
-        view.setTextSize(13f);
+        view.setTextSize(13.5f);
         view.setTextColor(getColor(R.color.muted));
         view.setLineSpacing(dp(4), 1f);
         view.setPadding(0, 0, 0, dp(4));
@@ -220,31 +235,28 @@ public class OnboardingActivity extends ComponentActivity {
     }
 
     private void addEntry(String name, String desc) {
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackgroundResource(R.drawable.card_bg);
-        card.setPadding(dp(14), dp(12), dp(14), dp(12));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(10);
-        card.setLayoutParams(lp);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.VERTICAL);
+        row.setBackgroundResource(R.drawable.row_bottom_line);
+        row.setPadding(0, dp(11), 0, dp(11));
 
         TextView title = new TextView(this);
         title.setText(name);
-        title.setTextSize(14f);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextSize(13.5f);
+        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         title.setTextColor(getColor(R.color.ink));
-        card.addView(title);
+        row.addView(title);
 
         TextView body = new TextView(this);
         body.setText(desc);
-        body.setTextSize(12f);
+        body.setTextSize(11.5f);
         body.setTextColor(getColor(R.color.muted));
         body.setLineSpacing(dp(3), 1f);
-        body.setPadding(0, dp(4), 0, 0);
-        card.addView(body);
+        body.setPadding(0, dp(3), 0, 0);
+        row.addView(body);
 
-        pageBox.addView(card);
+        pageBox.addView(row, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
     }
 
     private void finishOnboarding() {

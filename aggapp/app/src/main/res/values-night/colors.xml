@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 深色映射：暖墨底，不纯黑；朱提亮降饱和，仍是印章。 -->
+<resources>
+    <color name="paper">#16130F</color>
+    <color name="card">#201C17</color>
+    <color name="ink">#EDE6DA</color>
+    <color name="muted">#A79B8B</color>
+    <color name="line">#382F26</color>
+    <color name="accent">#D2685C</color>
+
+    <color name="wash">#3A211D</color>
+    <color name="chip">#2A241C</color>
+    <color name="cover">#2A241C</color>
+    <color name="accent_line">#66D2685C</color>
+</resources>

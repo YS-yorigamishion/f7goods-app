@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- 撤销条：墨色底、纸色字；夜间由 ink/paper 自动反转。 -->
 <shape xmlns:android="http://schemas.android.com/apk/res/android"
     android:shape="rectangle">
-    <solid android:color="#EE22201E" />
-    <corners android:radius="12dp" />
+    <solid android:color="@color/ink" />
+    <corners android:radius="6dp" />
 </shape>

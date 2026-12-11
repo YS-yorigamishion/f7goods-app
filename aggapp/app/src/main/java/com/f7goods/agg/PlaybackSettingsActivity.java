@@ -1,6 +1,7 @@
 package com.f7goods.agg;
 
 import android.app.AlertDialog;
+import android.content.res.Configuration;
 import android.graphics.Typeface;
 import android.os.Bundle;
 import android.view.Gravity;
@@ -32,6 +33,16 @@ public class PlaybackSettingsActivity extends ComponentActivity {
         buildUi();
     }
 
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        Washi.applySystemBars(this);
+        getWindow().getDecorView().post(() -> {
+            Washi.applySystemBars(this);
+            buildUi();
+        });
+    }
+
     private void buildUi() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -41,7 +52,7 @@ public class PlaybackSettingsActivity extends ComponentActivity {
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setBackgroundColor(getColor(R.color.card));
+        bar.setBackgroundColor(getColor(R.color.paper));
         bar.setPadding(dp(6), 0, dp(16), 0);
 
         TextView back = new TextView(this);
@@ -55,8 +66,8 @@ public class PlaybackSettingsActivity extends ComponentActivity {
 
         TextView title = new TextView(this);
         title.setText("播放设置");
-        title.setTextSize(15f);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextSize(17f);
+        Washi.serif(title, true);
         title.setTextColor(getColor(R.color.ink));
         bar.addView(title, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -142,19 +153,30 @@ public class PlaybackSettingsActivity extends ComponentActivity {
     }
 
     private void sectionLabel(LinearLayout parent, String text) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(14), 0, 0);
+        View tick = new View(this);
+        tick.setBackgroundColor(getColor(R.color.accent));
+        LinearLayout.LayoutParams tickLp = new LinearLayout.LayoutParams(dp(2), dp(9));
+        tickLp.rightMargin = dp(7);
+        row.addView(tick, tickLp);
         TextView label = new TextView(this);
         label.setText(text);
-        label.setTextSize(11f);
-        label.setTextColor(getColor(R.color.muted));
-        label.setPadding(dp(6), dp(18), dp(6), dp(4));
-        parent.addView(label);
+        label.setTextSize(12.5f);
+        Washi.serif(label, true);
+        label.setLetterSpacing(0.05f);
+        label.setTextColor(getColor(R.color.ink));
+        row.addView(label);
+        parent.addView(row);
     }
 
     private LinearLayout card() {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackgroundResource(R.drawable.card_bg);
-        card.setPadding(dp(14), dp(2), dp(14), dp(2));
+        card.setBackgroundResource(R.drawable.row_bottom_line);
+        card.setPadding(0, 0, 0, 0);
         return card;
     }
 
@@ -162,18 +184,18 @@ public class PlaybackSettingsActivity extends ComponentActivity {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(0, dp(14), 0, dp(14));
+        row.setPadding(0, dp(12), 0, dp(12));
 
         TextView name = new TextView(this);
         name.setText(label);
-        name.setTextSize(14f);
+        name.setTextSize(13.5f);
         name.setTextColor(getColor(R.color.ink));
         row.addView(name, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         TextView status = new TextView(this);
         status.setText(value);
-        status.setTextSize(13f);
+        status.setTextSize(11.5f);
         status.setTextColor(onClick == null ? getColor(R.color.muted) : getColor(R.color.accent));
         row.addView(status);
         if ("默认清晰度".equals(label)) qualityValue = status;
@@ -189,16 +211,17 @@ public class PlaybackSettingsActivity extends ComponentActivity {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(0, dp(6), 0, dp(6));
+        row.setPadding(0, dp(8), 0, dp(8));
 
         TextView label = new TextView(this);
         label.setText(text);
-        label.setTextSize(14f);
+        label.setTextSize(13.5f);
         label.setTextColor(getColor(R.color.ink));
         row.addView(label, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         Switch sw = new Switch(this);
+        Washi.styleSwitch(sw);
         sw.setChecked(checked);
         sw.setOnCheckedChangeListener(listener);
         row.addView(sw);
@@ -220,7 +243,7 @@ public class PlaybackSettingsActivity extends ComponentActivity {
         view.setTextSize(11f);
         view.setTextColor(getColor(R.color.muted));
         view.setLineSpacing(dp(2), 1f);
-        view.setPadding(dp(6), dp(6), dp(6), 0);
+        view.setPadding(0, dp(6), 0, 0);
         return view;
     }
 
