@@ -92,6 +92,9 @@ public class MainActivity extends ComponentActivity {
 
     private static final String HOME_F7 = "https://f7goods.com/";
     private static final String HOME_WIKI = "https://f7d.huijiwiki.com/wiki/%E9%A6%96%E9%A1%B5";
+    /** 全局搜索跳页签：目标 tab（0 周边 / 1 Wiki）与要加载的搜索 URL */
+    static final String EXTRA_OPEN_TAB = "open_tab";
+    static final String EXTRA_OPEN_URL = "open_url";
     private static final String DEFAULT_BFF = "http://10.0.2.2:3001";
     private static final int REQ_FILE = 1001;
 
@@ -284,7 +287,9 @@ public class MainActivity extends ComponentActivity {
             final int index = i;
             tabs[i].setOnClickListener(v -> showTab(index));
         }
-        showTab(getPrefs().getInt("last_tab", 0));
+        if (!handleOpenIntent(getIntent())) {
+            showTab(getPrefs().getInt("last_tab", 0));
+        }
         // 冷启动静默检查更新：24 小时内最多一次，失败不打扰（手动入口在「我的 → 关于」）
         UpdateChecker.maybeCheckOnStartup(this);
         // 首次启动（含覆盖升级后第一次）自动显示一次新手引导；完成/跳过后不再自动出现
@@ -352,6 +357,83 @@ public class MainActivity extends ComponentActivity {
         content.addView(target, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         applyTabChrome();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleOpenIntent(intent);
+    }
+
+    /**
+     * 处理全局搜索「周边 / Wiki」跳页签：open_tab=0 周边 / 1 Wiki，open_url 为搜索页。
+     * 先确保对应 WebView 已创建再 showTab；返回 true 表示本次 Intent 已被消费。
+     */
+    private boolean handleOpenIntent(Intent intent) {
+        if (intent == null) return false;
+        int target = intent.getIntExtra(EXTRA_OPEN_TAB, -1);
+        if (target != 0 && target != 1) return false;
+        String extraUrl = intent.getStringExtra(EXTRA_OPEN_URL);
+        // 按目标页签做精确 host 白名单：周边只认 f7goods.com、Wiki 只认 f7d.huijiwiki.com。
+        // 不匹配 / 解析失败 / 非 http(s) / 为空时作废本次 URL 并回退到对应首页，
+        // 避免外部显式 Intent 把 App 内 WebView 带到任意站点（钓鱼 / 诱导点击）。
+        String url = isAllowedUrlForTab(extraUrl, target)
+                ? extraUrl.trim()
+                : (target == 0 ? HOME_F7 : HOME_WIKI);
+        boolean created = false;
+        WebView web;
+        if (target == 0) {
+            if (webF7 == null) {
+                webF7 = buildWebView(url);
+                created = true;
+            }
+            web = webF7;
+        } else {
+            if (webWiki == null) {
+                webWiki = buildWebView(url);
+                created = true;
+            }
+            web = webWiki;
+        }
+        // 新建时 buildWebView 已加载 url；已有 WebView 才需要再 loadUrl
+        if (!created && web != null) web.loadUrl(url);
+        showTab(target);
+        return true;
+    }
+
+    private static boolean isWebUrl(String url) {
+        if (url == null) return false;
+        String lower = url.trim().toLowerCase(Locale.ROOT);
+        return lower.startsWith("https://") || lower.startsWith("http://");
+    }
+
+    /**
+     * 目标页签的 URL 白名单：只接受两个精确站点 host 的 http(s) 地址。
+     * tab 0（周边）只允许 {@code f7goods.com}；tab 1（Wiki）只允许 {@code f7d.huijiwiki.com}。
+     * 不放行任何子域；host 统一小写、去掉端口后比较（{@code Uri#getHost()} 一般已排除端口，这里兜底）。
+     * 其它页签、空值、无法解析的 URL 一律返回 false。
+     */
+    static boolean isAllowedUrlForTab(String url, int tab) {
+        if (!isWebUrl(url)) return false;
+        String host;
+        try {
+            host = Uri.parse(url.trim()).getHost();
+        } catch (Exception e) {
+            return false;
+        }
+        if (host == null) return false;
+        host = host.toLowerCase(Locale.ROOT);
+        int colon = host.indexOf(':');
+        if (colon >= 0) host = host.substring(0, colon);
+        if (host.isEmpty()) return false;
+        if (tab == 0) {
+            return host.equals("f7goods.com");
+        }
+        if (tab == 1) {
+            return host.equals("f7d.huijiwiki.com");
+        }
+        return false;
     }
 
     /** 底栏纸色、选中朱印与文字色：代码取色，切换深浅色后立即生效。 */
@@ -3284,6 +3366,8 @@ public class MainActivity extends ComponentActivity {
     static class Result {
         List<Video> items = new ArrayList<>();
         int total;
+        /** 过滤前的原始条数（全局搜索用于判断是否还有下一页，避免标签过滤后少翻页） */
+        int rawCount;
         int aiDropped;
         boolean hasMore;
         /** 非空表示这次加载有可重试的失败（网络 / 风控 / 接口错误），不是「到底」 */

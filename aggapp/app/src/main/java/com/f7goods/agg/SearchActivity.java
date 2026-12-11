@@ -7,6 +7,7 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.text.Editable;
 import android.text.TextWatcher;
+import android.util.Log;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
@@ -21,7 +22,10 @@ import android.widget.Toast;
 
 import androidx.activity.ComponentActivity;
 
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 /**
  * 全局搜索页（2.14.0 item 30，2.15.0 换「和纸册页」视觉）。
@@ -33,6 +37,9 @@ import java.util.List;
 public class SearchActivity extends ComponentActivity {
 
     private static final String BILI_ORIGIN = "https://api.bilibili.com";
+    /** 首屏只渲染命中前 5 条，第 6 条起由「展开更多」控制 */
+    private static final int FIRST_SCREEN_VIDEOS = 5;
+    private static final String LOG_TAG = "F7Search";
 
     private EditText input;
     private LinearLayout historyBox;
@@ -40,8 +47,16 @@ public class SearchActivity extends ComponentActivity {
     private LinearLayout videoBox;
     private LinearLayout videoErrorBox;
     private TextView videoStatus;
+    private TextView expandToggle;
     private TextView loadMore;
     private LinearLayout sourceBox;
+
+    /** 已拉取到的全部 tag 命中结果（跨页累积，展开只从这里取，不再发请求） */
+    private final List<MainActivity.Video> fetched = new ArrayList<>();
+    private final Set<String> fetchedIds = new HashSet<>();
+    private boolean expanded = false;
+    /** 当页/到底提示：非空时优先于「已显示 N 条」 */
+    private String pageNotice = null;
 
     private String keyword = "";
     private int page = 0;
@@ -169,6 +184,19 @@ public class SearchActivity extends ComponentActivity {
         videoBox = new LinearLayout(this);
         videoBox.setOrientation(LinearLayout.VERTICAL);
         resultBox.addView(videoBox);
+
+        expandToggle = new TextView(this);
+        expandToggle.setTextSize(12f);
+        expandToggle.setTextColor(getColor(R.color.accent));
+        expandToggle.setGravity(Gravity.CENTER);
+        expandToggle.setPadding(0, dp(9), 0, dp(9));
+        expandToggle.setVisibility(View.GONE);
+        expandToggle.setOnClickListener(v -> {
+            // 只切换已拉取结果的可见性：不触发任何网络请求
+            expanded = !expanded;
+            applyVideoVisibility();
+        });
+        resultBox.addView(expandToggle);
 
         videoErrorBox = new LinearLayout(this);
         videoErrorBox.setOrientation(LinearLayout.VERTICAL);
@@ -363,6 +391,11 @@ public class SearchActivity extends ComponentActivity {
         resultBox.setVisibility(View.VISIBLE);
         videoBox.removeAllViews();
         videoErrorBox.removeAllViews();
+        fetched.clear();
+        fetchedIds.clear();
+        expanded = false;
+        pageNotice = null;
+        expandToggle.setVisibility(View.GONE);
         videoStatus.setText("搜索中…");
         loadMore.setVisibility(View.GONE);
         buildSourceRows(keyword);
@@ -374,22 +407,30 @@ public class SearchActivity extends ComponentActivity {
     private void buildSourceRows(final String q) {
         sourceBox.removeAllViews();
         String encoded = Uri.encode(q);
-        sourceBox.addView(sourceRow("周边", "f7goods 同人周边",
+        sourceBox.addView(sourceRowToTab("周边", "f7goods 同人周边",
                 "在 f7goods 搜索「" + q + "」",
-                "https://f7goods.com/search.html?q=" + encoded));
-        sourceBox.addView(sourceRow("Wiki", "永远的7日之都 Wiki",
+                "https://f7goods.com/search.html?q=" + encoded, 0));
+        sourceBox.addView(sourceRowToTab("Wiki", "永远的7日之都 Wiki",
                 "在 Wiki 搜索「" + q + "」",
                 "https://f7d.huijiwiki.com/index.php?title=%E7%89%B9%E6%AE%8A:%E6%90%9C%E7%B4%A2"
-                        + "&search=" + encoded + "&fulltext=1"));
-        // 只有贴吧行走原生入口（周边 / Wiki 行由另一条线改成直达主界面页签，这里不动）
+                        + "&search=" + encoded + "&fulltext=1", 1));
+        // 贴吧行走原生入口：优先切到主界面贴吧 tab，原生不可用再退回网页版
         sourceBox.addView(tiebaSourceRow("贴吧", "永远的7日之都吧",
                 "在贴吧搜索「" + q + "」",
                 "https://tieba.baidu.com/f/search/res?ie=utf-8&qw=" + encoded));
     }
 
+    /** 周边 / Wiki：跳到 MainActivity 对应页签并加载搜索页。 */
+    private View sourceRowToTab(String label, String site, String desc,
+                                final String url, final int tabIndex) {
+        View row = sourceRowView(label, site, desc);
+        row.setOnClickListener(v -> openInMainTab(url, tabIndex));
+        return row;
+    }
+
     /** 贴吧来源行：优先切到主界面贴吧 tab 的原生搜索，原生入口不可用时退回网页版。 */
     private View tiebaSourceRow(String label, String site, String desc, final String url) {
-        View row = sourceRow(label, site, desc, url);
+        View row = sourceRowView(label, site, desc);
         row.setOnClickListener(v -> {
             if (MainActivity.openTiebaSearchFrom(this, q())) return;
             WebSearchActivity.start(this, label, q(), url);
@@ -398,6 +439,12 @@ public class SearchActivity extends ComponentActivity {
     }
 
     private View sourceRow(String label, String site, String desc, final String url) {
+        View row = sourceRowView(label, site, desc);
+        row.setOnClickListener(v -> WebSearchActivity.start(this, label, q(), url));
+        return row;
+    }
+
+    private View sourceRowView(String label, String site, String desc) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
@@ -433,9 +480,20 @@ public class SearchActivity extends ComponentActivity {
         arrow.setAlpha(0.85f);
         arrow.setPadding(dp(8), 0, dp(2), 0);
         row.addView(arrow);
-
-        row.setOnClickListener(v -> WebSearchActivity.start(this, label, q(), url));
         return row;
+    }
+
+    /**
+     * 跳到主界面周边（tab 0）/ Wiki（tab 1）页签，并让已有 WebView 加载搜索 URL。
+     * MainActivity 是 singleTask，本页会被移出返回栈（owner 已确认接受该取舍）。
+     */
+    private void openInMainTab(String url, int tabIndex) {
+        Intent intent = new Intent(this, MainActivity.class);
+        intent.putExtra(MainActivity.EXTRA_OPEN_TAB, tabIndex);
+        intent.putExtra(MainActivity.EXTRA_OPEN_URL, url);
+        intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        startActivity(intent);
+        finish();
     }
 
     private String q() {
@@ -462,6 +520,9 @@ public class SearchActivity extends ComponentActivity {
         }
 
         final String q = keyword;
+        if (Log.isLoggable(LOG_TAG, Log.DEBUG)) {
+            Log.d(LOG_TAG, "request page=" + targetPage + " append=" + append);
+        }
         new Thread(() -> {
             try {
                 MainActivity.Result result = BiliSearch.searchKeyword(q, targetPage, loadToken);
@@ -483,26 +544,73 @@ public class SearchActivity extends ComponentActivity {
     }
 
     private void onVideosLoaded(int targetPage, boolean append, MainActivity.Result result) {
-        if (!append) videoBox.removeAllViews();
+        if (!append) {
+            videoBox.removeAllViews();
+            fetched.clear();
+            fetchedIds.clear();
+            expanded = false;
+        }
+        // 只追加去重后的命中；已渲染行保留，展开/收起只改可见性，不重建、不联网
         for (MainActivity.Video v : result.items) {
+            if (v == null || v.id == null || !fetchedIds.add(v.id)) continue;
+            fetched.add(v);
             videoBox.addView(videoRow(v));
         }
         page = targetPage;
         hasMore = result.hasMore;
-        int shown = videoBox.getChildCount();
+        if (Log.isLoggable(LOG_TAG, Log.DEBUG)) {
+            Log.d(LOG_TAG, "loaded page=" + targetPage
+                    + " raw=" + result.rawCount
+                    + " matched=" + result.items.size()
+                    + " accumulated=" + fetched.size()
+                    + " hasMore=" + hasMore);
+        }
+
+        pageNotice = null;
         if (result.items.isEmpty()) {
-            if (shown == 0) {
-                videoStatus.setText("没有找到相关视频，换个关键词试试");
-            } else {
-                hasMore = false;
-                videoStatus.setText("没有更多了");
+            if (hasMore) {
+                // 本页原始 20 条里一条 tag 都没命中：不能当成「到底」
+                pageNotice = "本页没有符合标签的视频，可加载更多";
+            } else if (!fetched.isEmpty()) {
+                pageNotice = "没有更多了";
             }
-            loadMore.setVisibility(View.GONE);
+        }
+        loadMore.setText("加载更多");
+        loadMore.setEnabled(true);
+        loadMore.setVisibility(hasMore ? View.VISIBLE : View.GONE);
+        applyVideoVisibility();
+    }
+
+    /**
+     * 首屏只显示命中前 {@link #FIRST_SCREEN_VIDEOS} 条；其余行已经创建但 GONE。
+     * 「展开更多」只切换可见性，因此不会新增任何搜索请求，也不会重复加载封面。
+     */
+    private void applyVideoVisibility() {
+        int total = videoBox.getChildCount();
+        boolean hasHidden = total > FIRST_SCREEN_VIDEOS;
+        if (!hasHidden) expanded = false;
+        for (int i = 0; i < total; i++) {
+            boolean visible = expanded || i < FIRST_SCREEN_VIDEOS;
+            videoBox.getChildAt(i).setVisibility(visible ? View.VISIBLE : View.GONE);
+        }
+        if (hasHidden) {
+            expandToggle.setVisibility(View.VISIBLE);
+            expandToggle.setText(expanded
+                    ? "收起（已获取 " + total + " 条）"
+                    : "展开更多（已获取 " + total + " 条）");
         } else {
+            expandToggle.setVisibility(View.GONE);
+        }
+        int shown = expanded ? total : Math.min(FIRST_SCREEN_VIDEOS, total);
+        if (total == 0) {
+            videoStatus.setText(hasMore
+                    ? "本页没有符合标签的视频，可加载更多"
+                    : "没有找到符合七都标签的视频，换个关键词试试");
+        } else if (pageNotice != null) {
+            videoStatus.setText(pageNotice);
+        } else {
+            // 命中不足 5 条时显示实际条数，不自动补页
             videoStatus.setText("已显示 " + shown + " 条视频");
-            loadMore.setText("加载更多");
-            loadMore.setEnabled(true);
-            loadMore.setVisibility(hasMore ? View.VISIBLE : View.GONE);
         }
     }
 
