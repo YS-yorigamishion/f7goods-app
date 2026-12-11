@@ -41,6 +41,14 @@ final class BiliSearch {
             "永远的7日之都"
     };
 
+    /**
+     * 全局搜索的视频 tag 白名单：与主视频流 {@link MainActivity#isRelevantVideo}、
+     * aggapp/README 的固定白名单保持一致，接受两个官方写法。
+     */
+    private static final String[] SEVEN_TAGS = {
+            "永远的7日之都", "永远的七日之都"
+    };
+
     private static final int[] MIXIN_TAB = {
             46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
             27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13,
@@ -184,12 +192,34 @@ final class BiliSearch {
             if (item == null) continue;
             MainActivity.Video v = parseVideo(item);
             if (v == null || v.id.isEmpty() || !seen.add(v.id)) continue;
+            // 搜索接口没有 tag 参数，只能在客户端按 tag 精确过滤
+            if (!hasSevenTag(v.tags)) continue;
             r.items.add(v);
         }
         r.total = r.items.size();
+        // 原始条数 = 接口这一页返回的条数（过滤前），hasMore 必须按它判断：
+        // 否则一页 20 条里只有 3 条命中时，会被误判成到底而少翻页。
+        r.rawCount = arr.length();
         // 单页固定 20 条；不足一页或到 50 页上限就当作到底
-        r.hasMore = r.items.size() >= 20 && safePage < 50;
+        r.hasMore = r.rawCount >= 20 && safePage < 50;
         return r;
+    }
+
+    /**
+     * tag 精确匹配：把 tag 串按逗号拆分、逐项 trim 后与白名单做 equals。
+     * 不在整串上 contains，避免「永远的7日之都XX」这类误命中。
+     */
+    static boolean hasSevenTag(String tags) {
+        if (tags == null || tags.isEmpty()) return false;
+        String[] parts = tags.split(",");
+        for (String part : parts) {
+            String tag = part.trim();
+            if (tag.isEmpty()) continue;
+            for (String want : SEVEN_TAGS) {
+                if (want.equals(tag)) return true;
+            }
+        }
+        return false;
     }
 
     private static MainActivity.Video parseVideo(JSONObject item) {
