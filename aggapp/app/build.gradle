@@ -29,8 +29,8 @@ android {
         applicationId 'com.f7goods.agg'
         minSdk 24
         targetSdk 37
-        versionCode 83
-        versionName '2.14.0'
+        versionCode 84
+        versionName '2.15.0'
     }
 
     signingConfigs {
