@@ -375,7 +375,7 @@ public class MainActivity extends ComponentActivity {
         int target = intent.getIntExtra(EXTRA_OPEN_TAB, -1);
         if (target != 0 && target != 1) return false;
         String extraUrl = intent.getStringExtra(EXTRA_OPEN_URL);
-        // 按目标页签做域名白名单：周边只认 f7goods.com、Wiki 只认 huijiwiki.com。
+        // 按目标页签做精确 host 白名单：周边只认 f7goods.com、Wiki 只认 f7d.huijiwiki.com。
         // 不匹配 / 解析失败 / 非 http(s) / 为空时作废本次 URL 并回退到对应首页，
         // 避免外部显式 Intent 把 App 内 WebView 带到任意站点（钓鱼 / 诱导点击）。
         String url = isAllowedUrlForTab(extraUrl, target)
@@ -409,9 +409,9 @@ public class MainActivity extends ComponentActivity {
     }
 
     /**
-     * 目标页签的 URL 白名单：只接受目标站点的 http(s) 地址。
-     * tab 0（周边）限定 f7goods.com 及其子域；tab 1（Wiki）限定 huijiwiki.com 及其子域。
-     * host 统一小写、去掉端口后比较（{@code Uri#getHost()} 一般已排除端口，这里兜底）；
+     * 目标页签的 URL 白名单：只接受两个精确站点 host 的 http(s) 地址。
+     * tab 0（周边）只允许 {@code f7goods.com}；tab 1（Wiki）只允许 {@code f7d.huijiwiki.com}。
+     * 不放行任何子域；host 统一小写、去掉端口后比较（{@code Uri#getHost()} 一般已排除端口，这里兜底）。
      * 其它页签、空值、无法解析的 URL 一律返回 false。
      */
     static boolean isAllowedUrlForTab(String url, int tab) {
@@ -428,10 +428,10 @@ public class MainActivity extends ComponentActivity {
         if (colon >= 0) host = host.substring(0, colon);
         if (host.isEmpty()) return false;
         if (tab == 0) {
-            return host.equals("f7goods.com") || host.endsWith(".f7goods.com");
+            return host.equals("f7goods.com");
         }
         if (tab == 1) {
-            return host.equals("huijiwiki.com") || host.endsWith(".huijiwiki.com");
+            return host.equals("f7d.huijiwiki.com");
         }
         return false;
     }
