@@ -107,6 +107,7 @@ public class MainActivity extends ComponentActivity {
     private ExoPlayer player;
     private PlayerView playerView;
 
+    /** 贴吧原生 tab 的宿主 View：与周边 / Wiki 一样只建一次、之后复用（见 createTiebaView） */
     private View tiebaView;
     private WebView tiebaWeb;
     private ListView tiebaList;
@@ -324,7 +325,8 @@ public class MainActivity extends ComponentActivity {
             }
             maybeShowLongPressTip();
         } else if (index == 3) {
-            target = com.huanchengfly.tieba.post.EmbeddedForumHostKt.createEmbeddedForumView(this);
+            if (tiebaView == null) tiebaView = createTiebaView();
+            target = tiebaView;
         } else {
             target = buildMineView();
         }
@@ -343,6 +345,20 @@ public class MainActivity extends ComponentActivity {
             tabs[i].setTypeface(selected ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
             tabs[i].setBackground(selected ? Washi.tabUnderline(this) : null);
         }
+    }
+
+    /**
+     * 贴吧 tab 的原生宿主（item 54 第一阶段）。
+     *
+     * <p>周边 / Wiki 的 WebView 用字段缓存，切走再切回来页面还在；贴吧以前每次
+     * {@code showTab(3)} 都新建一个 ComposeView，{@code content.removeAllViews()} 之后
+     * composition 被销毁，于是切走再回来永远停在贴吧首页。这里改成和周边 / Wiki 一样
+     * 只建一次、之后复用。detach 不再销毁 composition 由 FluxTie 在
+     * {@code createEmbeddedForumView()} 里显式指定的
+     * {@code ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed} 保证。</p>
+     */
+    private View createTiebaView() {
+        return com.huanchengfly.tieba.post.EmbeddedForumHostKt.createEmbeddedForumView(this);
     }
 
     @Override
