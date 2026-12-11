@@ -42,6 +42,7 @@ import android.widget.CompoundButton;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
+import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
@@ -490,6 +491,17 @@ public class MainActivity extends ComponentActivity {
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setTextColor(getColor(R.color.ink));
         header.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        // 全局搜索入口：放在右侧操作区最前，图标 36dp，360dp 宽度下也不挤掉登录/屏蔽/刷新
+        ImageButton searchBtn = new ImageButton(this);
+        searchBtn.setImageResource(R.drawable.ic_search);
+        searchBtn.setBackground(null);
+        searchBtn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        searchBtn.setPadding(dp(6), dp(6), dp(6), dp(6));
+        searchBtn.setContentDescription("全局搜索");
+        searchBtn.setOnClickListener(v ->
+                startActivity(new Intent(this, SearchActivity.class)));
+        header.addView(searchBtn, new LinearLayout.LayoutParams(dp(36), dp(36)));
 
         biliLoginBtn = new TextView(this);
         biliLoginBtn.setTextSize(12f);
@@ -1346,6 +1358,8 @@ public class MainActivity extends ComponentActivity {
 
         addMineSection(root, "内容");
         addMineRow(root, "收藏夹", () -> openFavorites());
+        addMineRow(root, "观看历史", () ->
+                startActivity(new Intent(this, WatchHistoryActivity.class)));
         boolean loggedIn = BiliAuth.isLoggedIn(this);
         lastMineLoggedIn = loggedIn;
         String accountStatus;

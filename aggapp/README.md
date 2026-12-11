@@ -30,6 +30,22 @@
 - 屏蔽设置弹窗顶部显示「当前生效」的 AI 开关与自定义词，可直接编辑
 - BFF 模式数据来自 `/agg/feed?source=bilibili&category=...&blockAi=...&cursor=...`（默认直连 B 站，不依赖 BFF）
 
+## 全局搜索（2.14.0）
+
+- 视频页右上角放大镜 → 独立搜索页；顶部输入框 + 取消
+- 视频结果内联分页，复用 `BiliSearch` 的 wbi 搜索；错误统一走 `HumanError`
+- 周边 / Wiki / 贴吧按关键词打开对应站点的搜索页（应用内 WebView）：
+  - 周边：`https://f7goods.com/search.html?q=<关键词>`（站点搜索页读取 `q`）
+  - Wiki：`https://f7d.huijiwiki.com/index.php?title=特殊:搜索&search=<关键词>&fulltext=1`
+  - 贴吧：`https://tieba.baidu.com/f/search/res?ie=utf-8&qw=<关键词>`
+- 搜索历史本地最多 10 条、最近优先、去重，可单条删除/清空
+
+## 观看历史（2.14.0）
+
+- 打开视频详情时记录 bvid / 标题 / 封面 / 作者 / 播放位置 / 时间
+- 同 bvid 只保留一条，播放中更新位置与时间，最多 50 条；只存本机，不上传
+- 入口：我的 → 内容 → 观看历史；点击继续看，单条删除，清空需二次确认
+
 ## 直连模式（默认）
 
 视频页**默认直连 B 站**，不需要配置任何服务器，装上就能看。

@@ -164,6 +164,34 @@ final class BiliSearch {
         return r;
     }
 
+    /**
+     * 全局搜索页用：按用户输入的关键词直接搜 B 站视频，支持分页。
+     *
+     * <p>只复用 wbi 签名 / 请求头和单页解析，不走 {@link #fetch} 的固定关键词、
+     * EMITTED 去重与 412 状态机；分页上限与接口一致（50 页）。</p>
+     */
+    static MainActivity.Result searchKeyword(String keyword, int page,
+                                             MainActivity.LoadToken token) throws Exception {
+        String kw = keyword == null ? "" : keyword.trim();
+        MainActivity.Result r = new MainActivity.Result();
+        if (kw.isEmpty()) return r;
+        int safePage = Math.max(1, page);
+        JSONArray arr = searchPage(kw, safePage, token);
+        if (arr == null) return r;
+        Set<String> seen = new HashSet<>();
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject item = arr.optJSONObject(i);
+            if (item == null) continue;
+            MainActivity.Video v = parseVideo(item);
+            if (v == null || v.id.isEmpty() || !seen.add(v.id)) continue;
+            r.items.add(v);
+        }
+        r.total = r.items.size();
+        // 单页固定 20 条；不足一页或到 50 页上限就当作到底
+        r.hasMore = r.items.size() >= 20 && safePage < 50;
+        return r;
+    }
+
     private static MainActivity.Video parseVideo(JSONObject item) {
         try {
             MainActivity.Video v = new MainActivity.Video();
